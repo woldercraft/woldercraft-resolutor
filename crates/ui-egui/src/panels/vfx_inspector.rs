@@ -410,7 +410,7 @@ fn render_controls_tab(
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
                 ui.label(tl!("Operator:"));
-                craft_ui::ComboBox::from_id_salt(("vfx_ins_op", node.id.0)).selected_text(operator.label()).show_ui(ui, |ui| {
+                crate::legacy_dropdown::Dropdown::from_id_salt(("vfx_ins_op", node.id.0)).selected_text(operator.label()).show_ui(ui, |ui| {
                     for op in MergeOperator::ALL {
                         if ui.selectable_label(*operator == op, op.label()).clicked() {
                             let _ = app
@@ -420,7 +420,7 @@ fn render_controls_tab(
                     }
                 });
                 ui.label(tl!("Blend Mode:"));
-                craft_ui::ComboBox::from_id_salt(("vfx_ins_bm", node.id.0)).selected_text(blend_mode.label()).show_ui(ui, |ui| {
+                crate::legacy_dropdown::Dropdown::from_id_salt(("vfx_ins_bm", node.id.0)).selected_text(blend_mode.label()).show_ui(ui, |ui| {
                     for bm in LayerBlendMode::ALL {
                         if ui.selectable_label(*blend_mode == bm, bm.label()).clicked() {
                             let _ = app
@@ -636,7 +636,7 @@ fn render_controls_tab(
                         ui.horizontal(|ui| {
                             ui.add_space(6.0);
                             ui.label(localized);
-                            craft_ui::ComboBox::from_id_salt(("vfx_ins_ch", node.id.0, pd.id)).selected_text(cur_lbl).show_ui(ui, |ui| {
+                            crate::legacy_dropdown::Dropdown::from_id_salt(("vfx_ins_ch", node.id.0, pd.id)).selected_text(cur_lbl).show_ui(ui, |ui| {
                                 for (i, opt) in opts.iter().enumerate() {
                                     if ui.selectable_label(c as usize == i, *opt).clicked() {
                                         let _ = app

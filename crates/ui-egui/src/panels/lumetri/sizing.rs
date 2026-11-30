@@ -32,7 +32,7 @@ pub(super) fn show(ui: &mut egui::Ui, current_panel: crate::dock::PanelKind, ctx
         }
 
         ui.label(egui::RichText::new(tl!("Blanking")).small().color(t.text_dim));
-        let bl_resp = craft_ui::ComboBox::from_id_salt(("sizing-blanking", current_panel, ctx.is_secondary, ctx.scope_id, ctx.idx))
+        let bl_resp = crate::legacy_dropdown::Dropdown::from_id_salt(("sizing-blanking", current_panel, ctx.is_secondary, ctx.scope_id, ctx.idx))
             .selected_text(BLANKINGS[blanking])
             .width(88.0)
             .show_ui(ui, |ui| {

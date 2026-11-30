@@ -3062,6 +3062,7 @@ mod tests {
         let cx = FxCtx {
             t: Tick::ZERO,
             px_scale: 1.0,
+            mask_scale: 1.0,
             seconds: 0.0,
             timecode: "",
             clip_name: "",
@@ -3111,6 +3112,7 @@ mod tests {
         let cx = FxCtx {
             t: Tick::ZERO,
             px_scale: 1.0,
+            mask_scale: 1.0,
             seconds: 0.0,
             timecode: "",
             clip_name: "",
@@ -3144,6 +3146,7 @@ mod tests {
             env: None,
             frame_rate: 24.0,
             working: filmcraft_color::WorkingSpace::Rec709,
+            mask_scale: 1.0,
         };
         for d in filmcraft_project::effect_defs().iter().filter(|d| d.id.starts_with("ec.")) {
             let inst = d.instance();
@@ -3167,6 +3170,7 @@ mod tests {
             env: None,
             frame_rate: 24.0,
             working: filmcraft_color::WorkingSpace::Rec709,
+            mask_scale: 1.0,
         };
         // Directional blur: length without extra *2 multiplier
         let mut dir = find_effect("ec.blur.directional").unwrap().instance();

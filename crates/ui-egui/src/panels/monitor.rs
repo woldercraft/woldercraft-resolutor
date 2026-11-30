@@ -104,12 +104,15 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     } else {
         format!("monitor-{prefix}")
     };
+    // behind the playhead in the play direction: in reverse playback the pictures still
+    // finishing (kept running by `schedule_playback`) are above it
+    let back = crate::frames::Lookback { frames: app.frames.plan_lookback(key.target, rate.as_f64()), dir: dir.unwrap_or(1) };
     let (shown, on_screen) = if use_gpu {
         let found = app
             .frames
             .get_plan(&key)
             .map(|p| (key, p))
-            .or_else(|| app.frames.nearest_plan(key, 6))
+            .or_else(|| app.frames.nearest_plan(key, back))
             .or_else(|| asked.iter().find_map(|k| app.frames.get_plan(k).map(|p| (*k, p))))
             .or_else(|| playing_recent(app, key, dir).and_then(|k| app.frames.get_plan(&k).map(|p| (k, p))));
         match found {
@@ -118,10 +121,10 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
         }
     } else if grid {
         let recent = playing_recent(app, key, dir);
-        cpu_texture_as(app, &ctx, &tex_name, key, &asked, recent, display, true)
+        cpu_texture_as(app, &ctx, &tex_name, key, &asked, recent, display, true, back)
     } else {
         let recent = playing_recent(app, key, dir);
-        cpu_texture(app, &ctx, &tex_name, key, &asked, recent, display)
+        cpu_texture_as(app, &ctx, &tex_name, key, &asked, recent, display, false, back)
     };
     let exact = on_screen == Some(key);
     if which == Which::Program {
@@ -157,7 +160,17 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
             ui.painter().rect_filled(rpic, 0.0, t.monitor_bg);
         }
         let (reference, _) = if mv.transparency_grid {
-            cpu_texture_as(app, &ctx, &format!("monitor-{prefix}-ref-grid"), rkey, &[], None, DisplayMode::Composite, true)
+            cpu_texture_as(
+                app,
+                &ctx,
+                &format!("monitor-{prefix}-ref-grid"),
+                rkey,
+                &[],
+                None,
+                DisplayMode::Composite,
+                true,
+                crate::frames::Lookback::backward(6),
+            )
         } else {
             cpu_texture(app, &ctx, &format!("monitor-{prefix}-ref"), rkey, &[], None, DisplayMode::Composite)
         };
@@ -713,7 +726,7 @@ const ASKED_KEYS: usize = 64;
 /// is, and showing it keeps the picture one pass behind the mouse instead of frozen until the
 /// mouse rests. Playback has its own schedule and remembers nothing (what was on screen before
 /// Play is no stand-in for where it stopped).
-fn asked_before(app: &mut FilmcraftApp, prefix: &str, key: FrameKey, playing: bool) -> Vec<FrameKey> {
+pub(crate) fn asked_before(app: &mut FilmcraftApp, prefix: &str, key: FrameKey, playing: bool) -> Vec<FrameKey> {
     let asked = app.monitor_asked.entry(prefix.to_string()).or_default();
     if playing {
         asked.clear();
@@ -742,8 +755,9 @@ fn playing_recent(app: &FilmcraftApp, key: FrameKey, dir: Option<i64>) -> Option
 
 /// A monitor texture from the CPU frame path: the exact frame, else the nearest cached one before
 /// it, else the newest ready one of `asked` (see [`asked_before`]), else `recent` (while playing),
-/// with the display mode's channel mapping. Returns the texture and the frame it shows.
-fn cpu_texture(
+/// with the display mode's channel mapping. Returns the texture and the frame it shows. The monitor
+/// itself calls [`cpu_texture_as`] with the GPU path's look-back while playing.
+pub(crate) fn cpu_texture(
     app: &mut FilmcraftApp,
     ctx: &egui::Context,
     name: &str,
@@ -752,10 +766,11 @@ fn cpu_texture(
     recent: Option<FrameKey>,
     mode: DisplayMode,
 ) -> (Option<egui::TextureId>, Option<FrameKey>) {
-    cpu_texture_as(app, ctx, name, key, asked, recent, mode, false)
+    cpu_texture_as(app, ctx, name, key, asked, recent, mode, false, crate::frames::Lookback::backward(6))
 }
 
-/// [`cpu_texture`], keeping the frame's alpha when `alpha` is set (the Transparency Grid).
+/// [`cpu_texture`], looking back `back` frames (in the play direction) instead of six earlier
+/// ones, and keeping the frame's alpha when `alpha` is set (the Transparency Grid).
 #[allow(clippy::too_many_arguments)]
 fn cpu_texture_as(
     app: &mut FilmcraftApp,
@@ -766,12 +781,13 @@ fn cpu_texture_as(
     recent: Option<FrameKey>,
     mode: DisplayMode,
     alpha: bool,
+    back: crate::frames::Lookback,
 ) -> (Option<egui::TextureId>, Option<FrameKey>) {
     let found = app
         .frames
         .get(&key)
         .map(|img| (key, img))
-        .or_else(|| (1..=6).map(|d| FrameKey { frame: key.frame.saturating_sub(d), ..key }).find_map(|k| app.frames.get(&k).map(|img| (k, img))))
+        .or_else(|| back.frames_before(key.frame).map(|frame| FrameKey { frame, ..key }).find_map(|k| app.frames.get(&k).map(|img| (k, img))))
         .or_else(|| asked.iter().find_map(|k| app.frames.get(k).map(|img| (*k, img))))
         .or_else(|| recent.and_then(|k| app.frames.get(&k).map(|img| (k, img))));
     match found {
@@ -805,13 +821,13 @@ const EYEDROPPER_SCALE: f32 = 0.5;
 
 /// Eyedropper: while a colour parameter's eyedropper is armed (Effect Controls), the Program picture
 /// takes a crosshair and a click fills that parameter with the colour under the pointer. The colour is
-/// read from a render of the sequence at the playhead with the armed effect switched off (a Ultra Key
+/// read from a render of the sequence at the playhead with the armed effect switched off (an Ultra Key
 /// has already removed the green it is asked to key); Esc disarms.
 fn eyedropper(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response, pic: Rect, target: Target, rate: filmcraft_time::FrameRate, time: Tick) {
     let Some(armed) = app.ui.eyedropper.clone() else { return };
     let ctx = ui.ctx().clone();
     let pending_id = egui::Id::unique("eyedropper-pending");
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::framework::escape_pressed(&ctx) {
         app.ui.eyedropper = None;
         ctx.data_mut(|d| d.remove::<EyedropperPick>(pending_id));
         return;
@@ -849,11 +865,9 @@ fn eyedropper(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response, 
         app.ui.status = tl!("Eyedropper: no picture to sample").to_string();
         return;
     };
-    // the parameter stores linear values, like the colour picker beside it
     match &armed.kind {
         crate::state::EyedropperKind::ColorParam => {
-            let lin = egui::Rgba::from(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-            let mut params = json!({"clip": armed.clip, "effect": armed.effect, "param": armed.param, "value": [lin.r(), lin.g(), lin.b(), 1.0]});
+            let mut params = json!({"clip": armed.clip, "effect": armed.effect, "param": armed.param, "value": eyedropper_value(rgb)});
             if let Some(k) = armed.mask {
                 params["mask"] = json!(k);
             }
@@ -1040,6 +1054,13 @@ fn apply_3d_eyedropper(app: &mut FilmcraftApp, clip: u64, effect: usize, r: f32,
     }) {
         app.ui.status = err.to_string();
     }
+}
+
+/// The colour parameter value for a sampled pixel: colour parameters hold sRGB-encoded components
+/// (the keyers compare them with encoded pixels), like the swatch and the hex field beside them,
+/// so the picked bytes are stored as they are, not converted to linear (#2359 review).
+pub(crate) fn eyedropper_value(rgb: [u8; 3]) -> [f32; 4] {
+    [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, 1.0]
 }
 
 /// The average colour of the 5×5 pixels around `uv` (0..1 across and down) of a frame, so a noisy
@@ -1474,7 +1495,7 @@ fn transport(app: &mut FilmcraftApp, ui: &mut egui::Ui, row: Rect, which: Which)
     // roomy spacing when every button fits with it, tight spacing before any goes to the overflow menu
     let count = buttons.len() as f32;
     let gap = if count * TRANSPORT_BUTTON + (count - 1.0).max(0.0) * 6.0 <= available { 6.0 } else { 2.0 };
-    let Some(fit) = craft_ui::layout::fit_toolbar(&widths, available, gap, TRANSPORT_BUTTON) else {
+    let Some(fit) = crate::widgets::toolbar_fit::fit_toolbar(&widths, available, gap, TRANSPORT_BUTTON) else {
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_max(
                 pos2(row.min.x + left_reserve, row.min.y),
@@ -1978,6 +1999,15 @@ fn program_pixel_readout(
 
 #[cfg(test)]
 mod tests {
+    /// #2359 review: a picked mid-tone is stored as the sampled bytes, so the hex field beside the
+    /// parameter shows the colour that was clicked (it used to store the darker linear value).
+    #[test]
+    fn the_eyedropper_stores_the_colour_it_samples() {
+        let v = super::eyedropper_value([0x1e, 0xb4, 0x3c]);
+        assert_eq!(filmcraft_color::to_hex(v), "#1eb43c");
+        assert_eq!(v[3], 1.0);
+    }
+
     use super::*;
     use crate::frames::Rgba;
 

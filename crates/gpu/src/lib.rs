@@ -132,6 +132,12 @@ pub struct GpuCompositor {
     final_bgl: wgpu::BindGroupLayout,
     final_color_buf: wgpu::Buffer,
     final_color_custom: bool,
+    #[allow(dead_code)]
+    export_pipeline: wgpu::RenderPipeline,
+    #[allow(dead_code)]
+    export_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
+    srgb_lut_buf: wgpu::Buffer,
     accum: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
     accum_gen: u64,
     final_bg: Option<(wgpu::BindGroup, u64)>,
@@ -174,6 +180,19 @@ pub struct GpuCompositor {
     pub textures_reused: u64,
     max_local_uploads: usize,
     max_texture_pool: usize,
+    /// 16-bit Y'CbCr planes upload as they are (`R16Unorm`, [`OPTIONAL_FEATURES`]) instead of
+    /// being converted to half floats first.
+    raw16: bool,
+}
+
+/// Device features the compositor uses when the adapter has them; request them with
+/// [`optional_features`]. `TEXTURE_FORMAT_16BIT_NORM`: 10- and 12-bit Y'CbCr planes upload as
+/// their 16-bit codes, with no per-sample conversion on the CPU.
+pub const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+
+/// The [`OPTIONAL_FEATURES`] `adapter` has, for its `DeviceDescriptor::required_features`.
+pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & OPTIONAL_FEATURES
 }
 
 impl GpuCompositor {
@@ -271,12 +290,6 @@ pub fn f16_to_f32_fast(h: u16) -> f32 {
     }
 }
 
-/// 65536-entry lookup table: IEEE half (`u16`) → `f32` (256 KiB, fits in L2 cache).
-fn f16_to_f32_table() -> &'static [f32] {
-    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| (0..=u16::MAX).map(f16_to_f32_fast).collect())
-}
-
 /// Half-float texel data for one frame (one byte vector per plane), converted off the UI thread.
 /// 8-bit frames need no conversion and have none.
 #[derive(Clone, Debug, Default)]
@@ -315,16 +328,6 @@ impl PreparedPlan {
 
 /// Values per parallel chunk when converting.
 const CHUNK: usize = 1 << 15;
-
-fn u16_to_le_bytes(v: &[u16]) -> Arc<Vec<u8>> {
-    let mut out = filmcraft_frame::pool::take_u8_overwritten(v.len() * 2);
-    out.par_chunks_mut(CHUNK * 2).zip(v.par_chunks(CHUNK)).for_each(|(o, s)| {
-        for (dst, &src) in o.as_chunks_mut::<2>().0.iter_mut().zip(s) {
-            *dst = src.to_le_bytes();
-        }
-    });
-    Arc::new(out)
-}
 
 fn f32_to_f16_bytes(v: &[f32]) -> Arc<Vec<u8>> {
     let mut out = filmcraft_frame::pool::take_u8_overwritten(v.len() * 2);
@@ -371,6 +374,15 @@ pub fn prepare_frame(f: &VideoFrame) -> Option<Prepared> {
 
 /// Convert every layer of a plan for upload. Thread-safe and GPU-free: run it on a worker.
 pub fn prepare(plan: &FramePlan) -> PreparedPlan {
+    prepare_with(plan, false)
+}
+
+/// [`prepare`] for a compositor that uploads 16-bit planes as they are
+/// ([`GpuCompositor::uploads_raw_16bit`]): those are left unconverted. A mismatch is harmless:
+/// a converted plane uploads as half floats on any device, an unconverted one is converted at
+/// upload where the device has no 16-bit normalized textures.
+pub fn prepare_with(plan: &FramePlan, raw16: bool) -> PreparedPlan {
+    let prepare_layers = |layers: &[PlanLayer]| prepare_layers(layers, raw16);
     match plan {
         FramePlan::Layers { layers, .. } => prepare_layers(layers),
         FramePlan::Image(img) => PreparedPlan { image: Some(Prepared { planes: vec![f32_to_f16_bytes(&img.px)] }), ..Default::default() },
@@ -388,9 +400,46 @@ pub fn prepare(plan: &FramePlan) -> PreparedPlan {
     }
 }
 
-fn prepare_layers(layers: &[PlanLayer]) -> PreparedPlan {
-    PreparedPlan { layers: layers.iter().map(|l| prepare_frame(&l.frame)).collect(), ..Default::default() }
+fn prepare_layers(layers: &[PlanLayer], raw16: bool) -> PreparedPlan {
+    let prepare = |f: &VideoFrame| if raw16 && matches!(f.data, PixelData::Yuv16 { .. }) { None } else { prepare_frame(f) };
+    PreparedPlan { layers: layers.iter().map(|l| prepare(&l.frame)).collect(), ..Default::default() }
 }
+
+/// Export resolve pass: converts the `Rgba16Float` accumulator to `Rgba8Unorm` over black through
+/// [`filmcraft_color::linear_to_srgb_u8_table`] (4096 entries, index `clamp(v, 0.0, 1.0) * 4095.0 + 0.5`,
+/// `NaN` -> `0`), matching [`filmcraft_render::Image::over_black_rgba8`].
+const EXPORT_RESOLVE_WGSL: &str = "
+@group(0) @binding(0) var accum: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> srgb_lut: array<vec4<u32>, 256>;
+
+@vertex
+fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(vi & 2u) * 2.0 - 1.0;
+    return vec4(x, y, 0.0, 1.0);
+}
+
+fn srgb_lut_channel(v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    var idx = 0u;
+    if bits > 0u && bits <= 0x7f800000u {
+        if bits >= 0x3f800000u {
+            idx = 4095u;
+        } else {
+            idx = u32(v * 4095.0 + 0.5);
+        }
+    }
+    let word = srgb_lut[idx >> 4u][(idx >> 2u) & 3u];
+    let code = (word >> ((idx & 3u) * 8u)) & 0xffu;
+    return f32(code) / 255.0;
+}
+
+@fragment
+fn fs_export(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(accum, vec2<i32>(pos.xy), 0).rgb;
+    return vec4(srgb_lut_channel(c.r), srgb_lut_channel(c.g), srgb_lut_channel(c.b), 1.0);
+}
+";
 
 const MAX_SHARED_UPLOADS: usize = 32;
 const MAX_LOCAL_UPLOADS: usize = 32;
@@ -401,6 +450,10 @@ impl GpuCompositor {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("filmcraft-composite"),
             source: wgpu::ShaderSource::Wgsl(include_str!("composite.wgsl").into()),
+        });
+        let export_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("filmcraft-export-resolve"),
+            source: wgpu::ShaderSource::Wgsl(EXPORT_RESOLVE_WGSL.into()),
         });
         let layer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer"),
@@ -452,6 +505,26 @@ impl GpuCompositor {
             mapped_at_creation: false,
         });
         queue.write_buffer(&final_color_buf, 0, &[0u8; 64]);
+        let export_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("export-resolve"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, ..tex_entry(0) },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let srgb_lut_table = filmcraft_color::linear_to_srgb_u8_table();
+        let srgb_lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("export-srgb-lut"),
+            size: srgb_lut_table.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&srgb_lut_buf, 0, srgb_lut_table);
         let pl =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layer"), bind_group_layouts: &[Some(&layer_bgl)], immediate_size: 0 });
         let layer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -529,6 +602,27 @@ impl GpuCompositor {
             multiview_mask: None,
             cache: None,
         });
+        let epl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("export-resolve"),
+            bind_group_layouts: &[Some(&export_bgl)],
+            immediate_size: 0,
+        });
+        let export_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("export-resolve"),
+            layout: Some(&epl),
+            vertex: wgpu::VertexState { module: &export_shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &export_shader,
+                entry_point: Some("fs_export"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dummy"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -569,6 +663,9 @@ impl GpuCompositor {
             final_bgl,
             final_color_buf,
             final_color_custom: false,
+            export_pipeline,
+            export_bgl,
+            srgb_lut_buf,
             accum: None,
             accum_gen: 0,
             final_bg: None,
@@ -602,6 +699,7 @@ impl GpuCompositor {
             textures_reused: 0,
             max_local_uploads: MAX_LOCAL_UPLOADS,
             max_texture_pool: MAX_TEXTURE_POOL,
+            raw16: device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         }
     }
 
@@ -620,6 +718,11 @@ impl GpuCompositor {
         self.uploads.clear();
     }
 
+    /// Whether 16-bit Y'CbCr planes upload as they are (the device has 16-bit normalized
+    /// textures): pass it to [`prepare_with`].
+    pub fn uploads_raw_16bit(&self) -> bool {
+        self.raw16
+    }
     fn target(
         device: &wgpu::Device,
         slot: &mut Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
@@ -776,32 +879,49 @@ impl GpuCompositor {
                 let (sx, sy) = chroma.shifts();
                 let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
                 let scale = (1u32 << bits) as f32;
-                let use_unorm16 = prep.is_none() && self.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
-                let (fmt, code_scale, alpha_num) =
-                    if use_unorm16 { (wgpu::TextureFormat::R16Unorm, 65535.0, 65535.0) } else { (wgpu::TextureFormat::R16Float, scale, scale) };
-                let owned;
-                let p = match prep {
-                    Some(p) => p,
-                    None if use_unorm16 => {
-                        owned = Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| u16_to_le_bytes(p)).collect() };
-                        &owned
-                    }
-                    None => {
-                        owned = Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() };
-                        &owned
-                    }
+                // (full-resolution alpha plane: its codes span 0..2^bits - 1, hence its scale)
+                let (texs, vy, vu, vv, a, code_scale, alpha_scale) = if prep.is_none() && self.raw16 {
+                    // the codes as they are: R16Unorm samples are code / 65535
+                    let (ty, vy) = self.plane_texture(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[0]), 2);
+                    let (tu, vu) = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[1]), 2);
+                    let (tv, vv) = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[2]), 2);
+                    let mut texs = vec![
+                        (ty, vy.clone(), w, h, wgpu::TextureFormat::R16Unorm),
+                        (tu, vu.clone(), cw, ch, wgpu::TextureFormat::R16Unorm),
+                        (tv, vv.clone(), cw, ch, wgpu::TextureFormat::R16Unorm),
+                    ];
+                    let a = alpha.as_ref().map(|a| {
+                        let (ta, va) = self.plane_texture(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(a), 2);
+                        texs.push((ta, va.clone(), w, h, wgpu::TextureFormat::R16Unorm));
+                        va
+                    });
+                    let alpha_scale = if a.is_some() { 65535.0 / (scale - 1.0) } else { 0.0 };
+                    (texs, vy, vu, vv, a, 65535.0, alpha_scale)
+                } else {
+                    let owned;
+                    let p = match prep {
+                        Some(p) => p,
+                        None => {
+                            owned = Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() };
+                            &owned
+                        }
+                    };
+                    let (ty, vy) = self.plane_texture(w, h, wgpu::TextureFormat::R16Float, &p.planes[0], 2);
+                    let (tu, vu) = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Float, &p.planes[1], 2);
+                    let (tv, vv) = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Float, &p.planes[2], 2);
+                    let mut texs = vec![
+                        (ty, vy.clone(), w, h, wgpu::TextureFormat::R16Float),
+                        (tu, vu.clone(), cw, ch, wgpu::TextureFormat::R16Float),
+                        (tv, vv.clone(), cw, ch, wgpu::TextureFormat::R16Float),
+                    ];
+                    let a = alpha.as_ref().and_then(|_| p.planes.get(3)).map(|b| {
+                        let (ta, va) = self.plane_texture(w, h, wgpu::TextureFormat::R16Float, b, 2);
+                        texs.push((ta, va.clone(), w, h, wgpu::TextureFormat::R16Float));
+                        va
+                    });
+                    let alpha_scale = if a.is_some() { scale / (scale - 1.0) } else { 0.0 };
+                    (texs, vy, vu, vv, a, scale, alpha_scale)
                 };
-                let (ty, vy) = self.plane_texture(w, h, fmt, &p.planes[0], 2);
-                let (tu, vu) = self.plane_texture(cw, ch, fmt, &p.planes[1], 2);
-                let (tv, vv) = self.plane_texture(cw, ch, fmt, &p.planes[2], 2);
-                let mut texs = vec![(ty, vy.clone(), w, h, fmt), (tu, vu.clone(), cw, ch, fmt), (tv, vv.clone(), cw, ch, fmt)];
-                // (full-resolution alpha plane: its codes span 0..2^bits - 1, hence the scale)
-                let a = alpha.as_ref().and_then(|_| p.planes.get(3)).map(|b| {
-                    let (ta, va) = self.plane_texture(w, h, fmt, b, 2);
-                    texs.push((ta, va.clone(), w, h, fmt));
-                    va
-                });
-                let alpha_scale = if a.is_some() { alpha_num / (scale - 1.0) } else { 0.0 };
                 let _ = Chroma::C420;
                 Uploaded {
                     views: [vy, vu, vv, a.unwrap_or_else(dummy)],
@@ -1250,7 +1370,7 @@ impl GpuCompositor {
         };
         let (w, h) = (w.max(1), h.max(1));
         let accum_recreated = self.accum.as_ref().is_none_or(|s| s.2 != (w, h));
-        let accum_view = Self::target(&self.device, &mut self.accum, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_SRC);
+        let accum_view = Self::target(&self.device, &mut self.accum, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
         if accum_recreated {
             self.accum_gen = self.accum_gen.wrapping_add(1);
         }
@@ -1473,7 +1593,7 @@ impl GpuCompositor {
     ) -> (wgpu::TextureView, (u32, u32)) {
         let cpu = |c: &mut Self| {
             let plan = FramePlan::Composite { width, height, steps: steps.to_vec() };
-            c.composite_prepared(&FramePlan::Image(filmcraft_render::plan::execute_cpu(&plan)), None)
+            c.render_plan(&FramePlan::Image(filmcraft_render::plan::execute_cpu(&plan)), None, true, resolve)
         };
         if steps.iter().any(|s| matches!(s, PlanStep::Transition { effect, .. } if !transition::PushStage::supports(&effect.effect))) {
             self.cpu_transitions += 1;
@@ -1716,15 +1836,23 @@ impl GpuCompositor {
                 Some(InFlightExport { kind: InFlightKind::AccumF16 { slot, w, h, row, rx } })
             }
             ExportReadbackMode::Rgba8 => {
-                if matches!(plan, FramePlan::Composite { .. }) {
-                    return None;
-                }
                 self.uniform_buffer_idx = 0;
                 let t = std::time::Instant::now();
-                let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-rgba8") });
-                self.record_plan(&mut enc, plan, prep, true, true);
-                let (w, h, row) = self.copy_output_staging_slot(&mut enc, slot)?;
-                self.queue.submit([enc.finish()]);
+                let (w, h, row) = if matches!(plan, FramePlan::Composite { .. }) {
+                    self.render_plan(plan, prep, true, false);
+                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-rgba8") });
+                    self.resolve_export_rgba8(&mut enc)?;
+                    let size = self.copy_output_staging_slot(&mut enc, slot)?;
+                    self.queue.submit([enc.finish()]);
+                    size
+                } else {
+                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-rgba8") });
+                    self.record_plan(&mut enc, plan, prep, true, false);
+                    self.resolve_export_rgba8(&mut enc)?;
+                    let size = self.copy_output_staging_slot(&mut enc, slot)?;
+                    self.queue.submit([enc.finish()]);
+                    size
+                };
                 export_renderer::timing::add_submit(t.elapsed());
                 let (buf, _) = self.readback_slots.get(slot)?.as_ref()?;
                 let needed = u64::from(row).checked_mul(u64::from(h))?;
@@ -1863,14 +1991,14 @@ impl GpuCompositor {
             wgpu::TexelCopyBufferInfo { buffer: buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        self.queue.submit([enc.finish()]);
+        let submission = self.queue.submit([enc.finish()]);
         stage.end_frame();
         let slice = buf.slice(..needed);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        wait_mapped(&self.device, &rx)?;
+        wait_submission_mapped(&self.device, Some(submission), &rx)?;
         let data = slice.get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         let mut line = Vec::with_capacity((w * 16) as usize);
@@ -1891,8 +2019,8 @@ impl GpuCompositor {
     pub fn read_accumulator(&mut self) -> Option<(u32, u32, Vec<f32>)> {
         let mut enc = self.device.create_command_encoder(&Default::default());
         let size = self.copy_accumulator(&mut enc)?;
-        self.queue.submit([enc.finish()]);
-        self.map_accumulator(size)
+        let submission = self.queue.submit([enc.finish()]);
+        self.map_accumulator(size, submission)
     }
 
     fn ensure_readback_slot(&mut self, slot: usize, needed: u64) -> Option<()> {
@@ -1991,8 +2119,8 @@ impl GpuCompositor {
 
     /// Wait for the staging buffer filled by [`copy_accumulator`](Self::copy_accumulator) and
     /// convert its half floats to f32.
-    fn map_accumulator(&mut self, dimensions: (u32, u32, u32)) -> Option<(u32, u32, Vec<f32>)> {
-        self.map_accumulator_with_wait(dimensions, wait_mapped)
+    fn map_accumulator(&mut self, dimensions: (u32, u32, u32), submission: wgpu::SubmissionIndex) -> Option<(u32, u32, Vec<f32>)> {
+        self.map_accumulator_with_wait(dimensions, |device, rx| wait_submission_mapped(device, Some(submission), rx))
     }
 
     /// Keep the wait injectable so failure cleanup can be checked without stalling a driver.
@@ -2035,17 +2163,8 @@ impl GpuCompositor {
         let (width, row) = (w as usize, row as usize);
         let mut out = filmcraft_frame::pool::take_f32_overwritten(width.checked_mul(h as usize)?.checked_mul(4)?);
         let data = slice.get_mapped_range().ok()?;
-        let table = f16_to_f32_table();
-        let mut line = Vec::with_capacity(width * 8);
         // every row must be there: the pooled output holds stale values until written
-        let converted = out.chunks_exact_mut(width * 4).enumerate().all(|(y, dst)| {
-            let Some(src) = data.get(y * row..y * row + width * 8) else { return false };
-            copy_mapped(src, &mut line);
-            for (d, s) in dst.iter_mut().zip(line.as_chunks::<2>().0) {
-                *d = table[usize::from(u16::from_le_bytes(*s))];
-            }
-            true
-        });
+        let converted = f16_rows_to_f32(&data, &mut out, width, row);
         drop(data);
         if !converted {
             return None;
@@ -2056,6 +2175,45 @@ impl GpuCompositor {
         }
         export_renderer::timing::add_convert(t.elapsed());
         Some((w, h, out))
+    }
+
+    /// Export rendering of a frame the export only needs as opaque 8-bit sRGB: `plan` composited
+    /// into the linear float accumulator and resolved over black into the output texture through
+    /// [`filmcraft_color::linear_to_srgb_u8_table`] (the 4096-entry LUT that
+    /// [`Image::over_black_rgba8`](filmcraft_render::Image::over_black_rgba8) uses on the
+    /// [`render_export_prepared`] floats), then read back as RGBA8 rows for half the read-back
+    /// bytes and no conversion on the CPU. Layer plans and composites (`plan_frame` composites
+    /// only the transitions and adjustment layers the device draws); `None` on a failed read-back.
+    /// Resolve `accum` (`Rgba16Float`) over black into `output` (`Rgba8Unorm`) through the
+    /// 4096-entry sRGB LUT (`filmcraft_color::linear_to_srgb_u8_table`).
+    pub(crate) fn resolve_export_rgba8(&self, enc: &mut wgpu::CommandEncoder) -> Option<()> {
+        let (_, accum_view, _) = self.accum.as_ref()?;
+        let (_, out_view, _) = self.output.as_ref()?;
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("export-resolve"),
+            layout: &self.export_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(accum_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: self.srgb_lut_buf.as_entire_binding() },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("export-resolve"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: out_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.export_pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        Some(())
     }
 
     /// Read the output back as RGBA8 (tests / screenshots / thumbnails).
@@ -2074,13 +2232,13 @@ impl GpuCompositor {
             wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(*h) } },
             wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
         );
-        self.queue.submit([enc.finish()]);
+        let submission = self.queue.submit([enc.finish()]);
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        wait_mapped(&self.device, &rx)?;
+        wait_submission_mapped(&self.device, Some(submission), &rx)?;
         let data = slice.get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..*h {
@@ -2090,6 +2248,25 @@ impl GpuCompositor {
         buf.unmap();
         Some((*w, *h, out))
     }
+}
+
+/// Convert read-back `Rgba16Float` rows (`row` bytes apart, `width` pixels each) into `out` as
+/// f32; false when a row is missing (the caller then renders the frame on the CPU).
+fn f16_rows_to_f32(bytes: &[u8], out: &mut [f32], width: usize, row: usize) -> bool {
+    let row_len = width.saturating_mul(4);
+    if row_len == 0 {
+        return false;
+    }
+    let mut line = Vec::with_capacity(width.saturating_mul(8));
+    out.chunks_exact_mut(row_len).enumerate().all(|(y, d)| {
+        let start = y.saturating_mul(row);
+        let Some(src) = bytes.get(start..start.saturating_add(width.saturating_mul(8))) else { return false };
+        copy_mapped(src, &mut line);
+        for (d, s) in d.iter_mut().zip(line.as_chunks::<2>().0) {
+            *d = f16_to_f32_fast(u16::from_le_bytes(*s));
+        }
+        true
+    })
 }
 
 /// How long a GPU read-back waits, for the poll and then for the callback. Eight seconds is far
@@ -2110,7 +2287,19 @@ const MAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// So the callback is taken with a timeout of our own. Anything late is `None`: the CPU renderer
 /// takes the frame, which is what the poll's timeout was always meant to arrange.
 fn wait_mapped<T>(device: &wgpu::Device, rx: &std::sync::mpsc::Receiver<Result<(), T>>) -> Option<()> {
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(MAP_TIMEOUT) }).ok()?;
+    wait_submission_mapped(device, None, rx)
+}
+
+/// Wait for `submission_index` (or the latest submission when `None`) and take its `map_async`
+/// callback within [`MAP_TIMEOUT`]. Only the caller's own submission when known: export renderers
+/// share one device, and waiting for the device's latest submission made each renderer wait for
+/// the frames the others had queued.
+fn wait_submission_mapped<T>(
+    device: &wgpu::Device,
+    submission_index: Option<wgpu::SubmissionIndex>,
+    rx: &std::sync::mpsc::Receiver<Result<(), T>>,
+) -> Option<()> {
+    device.poll(wgpu::PollType::Wait { submission_index, timeout: Some(MAP_TIMEOUT) }).ok()?;
     rx.recv_timeout(MAP_TIMEOUT).ok()?.ok()
 }
 
@@ -2126,7 +2315,7 @@ pub(crate) fn copy_mapped(src: &[u8], line: &mut Vec<u8>) {
 /// Shader source: kind (0 RGBA8 sRGB, 1 linear premultiplied RGBA, 2 YUV), sampling scales, dimensions, color.
 struct SrcInfo {
     kind: u32,
-    /// Texture sample -> code units: 255 for R8Unorm, 2^bits for R16Float.
+    /// Texture sample -> code units: 255 for R8Unorm, 2^bits for R16Float, 65535 for R16Unorm.
     code_scale: f32,
     /// YUV quantization levels: 2^bits; R8Unorm's decoding scale is one less.
     code_levels: f32,

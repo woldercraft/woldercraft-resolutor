@@ -24,7 +24,18 @@ const EXACT: f32 = 1e-4;
 const FLIPS: f64 = 0.01;
 
 fn cx(t: Tick, px_scale: f32) -> FxCtx<'static> {
-    FxCtx { t, px_scale, seconds: 0.0, timecode: "", clip_name: "", project: None, env: None, frame_rate: 24.0, working: filmcraft_color::WorkingSpace::Rec709 }
+    FxCtx {
+        t,
+        px_scale,
+        mask_scale: px_scale,
+        seconds: 0.0,
+        timecode: "",
+        clip_name: "",
+        project: None,
+        env: None,
+        frame_rate: 24.0,
+        working: filmcraft_color::WorkingSpace::Rec709,
+    }
 }
 
 fn effect(id: &str, params: &[(&str, ParamValue)]) -> EffectInstance {
@@ -1506,7 +1517,18 @@ fn gpu_lumetri_hdr_matches_cpu() {
     let e = effect("lumetri", &[("exposure", fl(0.5)), ("contrast", fl(40.0)), ("hdr_specular", fl(-50.0))]);
 
     for working in [filmcraft_color::WorkingSpace::Rec2100Pq, filmcraft_color::WorkingSpace::Rec2100Hlg] {
-        let ctx = FxCtx { t: Tick::ZERO, px_scale: 1.0, seconds: 0.0, timecode: "", clip_name: "", project: None, env: None, frame_rate: 24.0, working };
+        let ctx = FxCtx {
+            t: Tick::ZERO,
+            px_scale: 1.0,
+            seconds: 0.0,
+            timecode: "",
+            clip_name: "",
+            project: None,
+            env: None,
+            frame_rate: 24.0,
+            working,
+            mask_scale: 1.0,
+        };
         let op = FxOp::eval(&e, &ctx, w as usize, h as usize).expect("HDR basic Lumetri runs on GPU");
         assert!(op.gpu_ok(), "{working:?}: expected gpu_ok");
         let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };

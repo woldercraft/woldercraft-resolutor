@@ -366,6 +366,7 @@ fn timeline_color_ops(project: &Project, seq: &Sequence, t: Tick, scale: f32, ca
     let cx = crate::effects::FxCtx {
         t,
         px_scale: scale,
+        mask_scale: scale,
         seconds: t.seconds(),
         timecode: "",
         clip_name: "Timeline",
@@ -435,7 +436,7 @@ pub fn is_cpu_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOpti
 /// The frames [`plan_frame`] does not plan: a frame with an adjustment layer the device (`caps`)
 /// can't run or a complex transition anywhere at `t` (whole-frame fallback).
 fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, caps: DeviceCaps) -> bool {
-    !layered_at(project, seq, t, scale, caps)
+    !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
 }
 
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {
@@ -461,6 +462,7 @@ fn adjustment_ops(
     let cx = crate::effects::FxCtx {
         t: mt,
         px_scale: scale,
+        mask_scale: scale,
         seconds: (t - it.start).seconds(),
         timecode: "",
         clip_name: &it.name,
@@ -747,7 +749,9 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
             let tc = "";
             let cx = crate::effects::FxCtx {
                 t: mt,
-                px_scale,
+                // as the CPU path: effect sizes are capped, mask outlines use the true ratio
+                px_scale: px_scale.min(crate::MAX_EFFECT_PX_SCALE),
+                mask_scale: px_scale,
                 seconds: (t - item.start).seconds(),
                 timecode: tc,
                 clip_name: &item.name,

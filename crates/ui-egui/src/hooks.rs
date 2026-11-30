@@ -96,6 +96,10 @@ pub struct HostHooks {
     /// Files or an image on the system clipboard, for Paste in the Timeline and the Project panel
     /// (#611). Without it Paste only pastes clips copied in FilmCraft.
     pub clipboard_media: Option<Box<dyn FnMut() -> Option<ClipboardMedia>>>,
+    /// Regenerate the local AI integration token on disk and restart the server if active.
+    pub regenerate_ai_token: Option<Box<dyn FnMut() -> (Option<Receiver<crate::ControlRequest>>, AiControlStatus)>>,
+    /// Plain text for native menu Paste; web/keyboard hosts can supply Event::Paste directly.
+    pub clipboard_text: Option<Box<dyn FnMut() -> Option<String>>>,
     /// Release freed process heap memory back to the operating system (e.g. malloc_trim on Linux).
     pub trim_heap: Option<Box<dyn Fn() + Send + Sync>>,
     /// Start, stop, or reconfigure the local AI integration control server without restarting.
@@ -104,8 +108,6 @@ pub struct HostHooks {
     pub ai_control_status: Option<Box<dyn Fn() -> AiControlStatus>>,
     /// Current runtime status, active token, and helper paths for Preferences ▸ AI Integration.
     pub ai_control_info: Option<Box<dyn Fn() -> AiControlInfo>>,
-    /// Regenerate the local AI integration token on disk and restart the server if active.
-    pub regenerate_ai_token: Option<Box<dyn FnMut() -> (Option<Receiver<crate::ControlRequest>>, AiControlStatus)>>,
 }
 
 /// Snapshot of the local AI integration control server state for Preferences ▸ AI Integration.

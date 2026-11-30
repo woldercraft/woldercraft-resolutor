@@ -551,7 +551,12 @@ fn an_item_inside_a_non_folder_moves_to_the_top_level_when_a_project_is_opened()
 
 /// #3324: a layer of [`project_with_layer`] with `add` applied and three keys (at 1, 2 and 3 s)
 /// with `values` on the property at `path`, and that layer with the middle key's value `mid`.
-fn middle_key_edit(add: impl FnOnce(&mut Ids, &mut crate::effectcraft_project::Layer), path: &str, values: [Value; 3], mid: Value) -> (crate::effectcraft_project::Layer, crate::effectcraft_project::Layer) {
+fn middle_key_edit(
+    add: impl FnOnce(&mut Ids, &mut crate::effectcraft_project::Layer),
+    path: &str,
+    values: [Value; 3],
+    mid: Value,
+) -> (crate::effectcraft_project::Layer, crate::effectcraft_project::Layer) {
     let (mut p, cid) = project_with_layer();
     let mut l = p.comp(cid).unwrap().layers[0].clone();
     add(&mut Ids(&mut p.next_id), &mut l);
@@ -805,7 +810,8 @@ fn a_first_key_edit_on_a_reversed_layer_reaches_the_out_point() {
 #[test]
 fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
     let v3 = |x: f64| Value::Vec3([x, 0.0, 0.0]);
-    let (a, b) = middle_key_edit(|_, l| l.auto_orient = crate::effectcraft_project::AutoOrient::AlongPath, "transform/position", [v3(0.0), v3(5.0), v3(9.0)], v3(2.0));
+    let (a, b) =
+        middle_key_edit(|_, l| l.auto_orient = crate::effectcraft_project::AutoOrient::AlongPath, "transform/position", [v3(0.0), v3(5.0), v3(9.0)], v3(2.0));
     assert_eq!(b.keyframe_spans(&a, true, false), None);
     let (a, b) = middle_key_edit(|_, _| {}, "transform/position", [v3(0.0), v3(5.0), v3(9.0)], v3(2.0));
     assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key(), "without Auto-Orient");

@@ -13,7 +13,7 @@ use filmcraft_time::FrameRate;
 use rayon::prelude::*;
 
 use crate::settings::{ExportEffects, Placement, Scaling, TextOverlay};
-use crate::{ExportError, ExportSettings, FrameRenderer, GpuRendering, Result, build_frame_renderer, note_gpu_fallback, note_gpu_frame};
+use crate::{ExportError, ExportSettings, FrameRenderer, GpuRendering, Result, keep_idle_renderers, note_gpu_fallback, note_gpu_frame, take_frame_renderer};
 
 /// Image overlays originate outside the project and are expanded to f32 working images. This
 /// admits ordinary 4K artwork while keeping both source decode and resampling bounded.
@@ -166,6 +166,10 @@ pub(crate) struct Pipeline {
     /// Frames may leave as ready NV12 (`w * h * 3 / 2` bytes) instead of RGBA8: the encoder takes
     /// it and Color conversion is Auto ([`Pipeline::set_nv12`]).
     nv12: std::sync::atomic::AtomicBool,
+    /// Nothing is done to the picture after rendering (SDR, no alpha, rendered at the output size
+    /// with nothing to fit, no overlay): the renderers hand over the final 8-bit frame
+    /// ([`FrameRenderer::render_rgba8`]).
+    rgba8_direct: bool,
 }
 
 impl Drop for Pipeline {
@@ -179,7 +183,16 @@ impl Drop for Pipeline {
     /// without this a long-lived process holds gigabytes after every export. Caches in use by
     /// another thread (a monitor) are left alone.
     fn drop(&mut self) {
+        // A part of a larger job hands its working renderers to the next part (building them is
+        // most of a short part's setup); a standalone export frees them with the rest.
+        if let Some(pool) = self.renderer.take()
+            && !self.trim_pool
+            && !pool.failed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            keep_idle_renderers(std::mem::take(&mut *pool.renderers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+        }
         if self.trim_pool {
+            crate::release_idle_renderers();
             self.trim();
         }
     }
@@ -259,7 +272,7 @@ impl Pipeline {
             let count = rayon::current_num_threads().clamp(2, 4);
             let mut list = Vec::with_capacity(count);
             for _ in 0..count {
-                if let Some(r) = build_frame_renderer() {
+                if let Some(r) = take_frame_renderer() {
                     list.push(r);
                 } else {
                     break;
@@ -267,6 +280,16 @@ impl Pipeline {
             }
             RendererPool::new(list)
         };
+        // what `finish` would do to a rendered frame besides encoding it to 8-bit over black: nothing
+        let name_overlay = effects.name_overlay.enabled && !effects.name_overlay.text.trim().is_empty();
+        let rgba8_direct = !hdr_out
+            && !settings.keeps_alpha()
+            && overlay.is_none()
+            && !name_overlay
+            && !effects.timecode_overlay.enabled
+            && geom.offset == (0, 0)
+            && (w, h) == (r.width, r.height)
+            && geom.content.is_none_or(|c| c == (w as usize, h as usize));
         Ok(Pipeline {
             renderer,
             seq_rate: q.settings.frame_rate,
@@ -286,6 +309,7 @@ impl Pipeline {
             out_tf,
             effects,
             overlay,
+            rgba8_direct,
         })
     }
 
@@ -377,6 +401,31 @@ impl Pipeline {
         // inside the pool, as many frames at a time as there are renderers instead of one per
         // export thread.
         let pool = self.renderer.as_ref().filter(|pool| !filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps));
+        if self.rgba8_direct
+            && let Some(pool) = pool
+        {
+            // Nothing is done to this export's picture after rendering: the renderer hands over
+            // the final 8-bit frame instead of a float one for the CPU to convert.
+            let asked = web_time::Instant::now();
+            let got = pool
+                .with(|r| {
+                    crate::note_lock_wait(asked.elapsed());
+                    r.render_rgba8(&self.project, self.seq, t, self.opts, sources)
+                })
+                .flatten();
+            let (w, h) = (self.w as usize, self.h as usize);
+            if let Some((_, _, mut rgba)) = got.filter(|(gw, gh, px)| (*gw, *gh) == (w, h) && px.len() == w.saturating_mul(h).saturating_mul(4)) {
+                note_gpu_frame();
+                let lim = &self.effects.video_limiter;
+                if lim.enabled {
+                    limit_rgba8(&mut rgba, lim.min_percent, lim.max_percent);
+                }
+                return (rgba, Vec::new());
+            }
+            // a frame the renderer did not draw (a transition, an error): the CPU reference renders it
+            note_gpu_fallback();
+            return self.finish(filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources), t);
+        }
         let gpu = match pool {
             Some(pool) if pool.supports_plan => {
                 // Decode and plan the frame BEFORE acquiring a GPU renderer from the pool so
@@ -463,6 +512,11 @@ impl Pipeline {
                 filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources)
             }
         };
+        self.finalize_image(img, t)
+    }
+
+    #[inline]
+    fn finish(&self, img: Image, t: filmcraft_time::Tick) -> (Vec<u8>, Vec<f32>) {
         self.finalize_image(img, t)
     }
 
@@ -717,7 +771,7 @@ fn composite(dst: &mut Image, src: &Image, x: i64, y: i64, opacity: f32) {
 
 /// Load a PNG / JPEG overlay as premultiplied linear light, `width` pixels wide.
 fn load_overlay(path: &str, width: f32) -> Result<Image> {
-    let bytes = std::fs::read(path).map_err(|e| ExportError::Io(format!("image overlay {path}: {e}")))?;
+    let bytes = filmcraft_media::reader::read_regular_file(std::path::Path::new(path)).map_err(|e| ExportError::Io(format!("image overlay {path}: {e}")))?;
     let mut reader = image::ImageReader::new(Cursor::new(bytes));
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);

@@ -1290,16 +1290,17 @@ fn render_single_palette(tool_id: &str, current_panel: crate::dock::PanelKind, u
             ui.horizontal(|ui| {
                 ui.add_sized(vec2(110.0, 20.0), egui::Label::new(egui::RichText::new(tl!("Look")).color(t.text_dim)));
                 let mut sel = look;
-                let cb = craft_ui::ComboBox::from_id_salt(("lumetri-look", current_panel, ctx.is_secondary, ctx.is_group_mode, ctx.scope_id, ctx.idx))
-                    .selected_text(opts.get(look).map_or(tl!("None"), |o| crate::i18n::t(o)))
-                    .width((ui.available_width() - 40.0).max(60.0))
-                    .show_ui(ui, |ui| {
-                        for (i, o) in opts.iter().enumerate() {
-                            if ui.selectable_value(&mut sel, i, crate::i18n::t(o)).changed() {
-                                ctx.actions.push(json!({"clip": ctx.clip.0, "effect": ctx.idx, "param": "look", "value": i}));
+                let cb =
+                    crate::legacy_dropdown::Dropdown::from_id_salt(("lumetri-look", current_panel, ctx.is_secondary, ctx.is_group_mode, ctx.scope_id, ctx.idx))
+                        .selected_text(opts.get(look).map_or(tl!("None"), |o| crate::i18n::t(o)))
+                        .width((ui.available_width() - 40.0).max(60.0))
+                        .show_ui(ui, |ui| {
+                            for (i, o) in opts.iter().enumerate() {
+                                if ui.selectable_value(&mut sel, i, crate::i18n::t(o)).changed() {
+                                    ctx.actions.push(json!({"clip": ctx.clip.0, "effect": ctx.idx, "param": "look", "value": i}));
+                                }
                             }
-                        }
-                    });
+                        });
                 ctx.auto_rows.push(("lumetri.param.look".into(), cb.response.rect, "Look"));
             });
             match_view::lut_combo(ui, app, current_panel, ctx.is_secondary, ctx.e, "look_lut", tl!("Look LUT"), false, ctx.lut_actions, ctx.auto_rows);
@@ -1624,7 +1625,7 @@ fn render_single_palette(tool_id: &str, current_panel: crate::dock::PanelKind, u
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(tl!("Window:")).color(t.text_dim).small());
                     let mut chosen_mask = sel_mask_idx;
-                    let mask_cb = craft_ui::ComboBox::from_id_salt(("lumetri_mask_select", current_panel, ctx.is_secondary, ctx.idx))
+                    let mask_cb = crate::legacy_dropdown::Dropdown::from_id_salt(("lumetri_mask_select", current_panel, ctx.is_secondary, ctx.idx))
                         .selected_text(format!("{} ({})", m.name, sel_mask_idx + 1))
                         .show_ui(ui, |ui| {
                             for (mi, mk) in ctx.e.masks.iter().enumerate() {
@@ -1650,7 +1651,7 @@ fn render_single_palette(tool_id: &str, current_panel: crate::dock::PanelKind, u
                         (filmcraft_project::MaskMode::None, "none", tl!("Off")),
                     ];
                     let cur_mode_lbl = modes.iter().find(|(md, _, _)| *md == m.mode).map_or(tl!("Add"), |(_, _, l)| *l);
-                    let mode_cb = craft_ui::ComboBox::from_id_salt(("lumetri_mask_mode", current_panel, ctx.is_secondary, ctx.idx, sel_mask_idx))
+                    let mode_cb = crate::legacy_dropdown::Dropdown::from_id_salt(("lumetri_mask_mode", current_panel, ctx.is_secondary, ctx.idx, sel_mask_idx))
                         .selected_text(cur_mode_lbl)
                         .width(82.0)
                         .show_ui(ui, |ui| {
@@ -2589,7 +2590,7 @@ fn draw_qualifier_section(app: &mut FilmcraftApp, ui: &mut egui::Ui, current_pan
         ui.add_sized(vec2(110.0, 20.0), egui::Label::new(egui::RichText::new(tl!("Show Mask")).color(t.text_dim)));
         let mut sel = mask;
         let modes = [tl!("Off"), tl!("Color/Gray"), tl!("Color/Black"), tl!("White/Black")];
-        let cb = craft_ui::ComboBox::from_id_salt(("hsl-mask", current_panel, ctx.is_secondary, ctx.is_group_mode, ctx.scope_id, ctx.idx))
+        let cb = crate::legacy_dropdown::Dropdown::from_id_salt(("hsl-mask", current_panel, ctx.is_secondary, ctx.is_group_mode, ctx.scope_id, ctx.idx))
             .selected_text(modes.get(mask).copied().unwrap_or(modes[0]))
             .show_ui(ui, |ui| {
                 for (i, o) in modes.iter().enumerate() {

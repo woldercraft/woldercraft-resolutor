@@ -508,6 +508,7 @@ mod tests {
             env: None,
             frame_rate: 24.0,
             working: WorkingSpace::Rec709,
+            mask_scale: 1.0,
         }
     }
 

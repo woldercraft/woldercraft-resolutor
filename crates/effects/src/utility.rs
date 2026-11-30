@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use crate::file_cache::{self, Registered};
 use crate::effectcraft_color::luminance;
 use crate::effectcraft_keyframe::Value;
 use crate::effectcraft_project::ParamUi;
+use crate::file_cache::{self, Registered};
 use rayon::prelude::*;
 
 use crate::util::{premul, unpremul};

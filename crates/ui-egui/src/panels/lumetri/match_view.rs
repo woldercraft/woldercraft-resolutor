@@ -71,7 +71,7 @@ pub(crate) fn lut_menu(
     entries.extend(builtins.into_iter().map(|b| (format!("builtin:{}", b.id), b.label.clone())));
     entries.extend(app.session.project.luts.iter().map(|l| (format!("lib:{}", l.id), l.name.clone())));
     let mut pick = None;
-    let r = craft_ui::ComboBox::from_id_salt(salt).selected_text(shown).truncate().width(width).show_ui(ui, |ui| {
+    let r = crate::legacy_dropdown::Dropdown::from_id_salt(salt).selected_text(shown).truncate().width(width).show_ui(ui, |ui| {
         for (r, name) in &entries {
             let b = ui.selectable_label(r == cur, name);
             app.auto.add(&format!("{auto_id}.lut.{}", if r.is_empty() { "none" } else { r }), b.rect, name);
