@@ -685,6 +685,9 @@ pub struct UiState {
     /// Effect Controls: filter to animated/keyframed parameters only.
     #[serde(default)]
     pub effect_controls_animated_only: bool,
+    /// Effect Controls: selected track ID when inspecting track-level effects (#623).
+    #[serde(default)]
+    pub effect_controls_track: Option<u64>,
     /// Active node ID in the clip's [`filmcraft_project::VfxGraph`] (`VfxNodes` + `EffectControls`).
     #[serde(default)]
     pub vfx_active_node_id: Option<u64>,
@@ -1446,6 +1449,7 @@ impl Default for UiState {
             effect_controls_show_lane: None,
             effect_controls_search: String::new(),
             effect_controls_animated_only: false,
+            effect_controls_track: None,
             vfx_active_node_id: None,
             vfx_viewer_nodes: [None, None],
             vfx_inspector_tab: 0,

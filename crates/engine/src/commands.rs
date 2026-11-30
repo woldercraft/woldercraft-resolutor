@@ -3821,6 +3821,70 @@ fn build() -> Vec<CommandSpec> {
             })?;
             Ok(json!({"applied": applied}))
         }),
+        cmd!("track.applyEffect", "Apply Track Effect", [], None, r#"{"track":"V1"|id,"effect":str}"#, has_seq, |s, p| {
+            let tr = track_p(s, p, "track", "track.applyEffect")?.ok_or_else(|| bad("track.applyEffect", "need `track`"))?;
+            let id = str_p(p, "effect").ok_or_else(|| bad("track.applyEffect", "need `effect`"))?;
+            let def = filmcraft_project::find_effect(id)
+                .or_else(|| filmcraft_project::find_effect_by_name(id))
+                .ok_or_else(|| bad("track.applyEffect", format!("unknown effect `{id}`")))?;
+            if matches!(def.kind, filmcraft_project::EffectKind::VideoTransition | filmcraft_project::EffectKind::AudioTransition) {
+                return Err(bad("track.applyEffect", "transitions cannot be applied to tracks"));
+            }
+            let (fw, fh) = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).unwrap_or((1920, 1080));
+            let label = format!("Apply {} to Track", def.name);
+            let idx = s.edit_sequence(&label, |q, _, _| {
+                let t = q.track_mut(tr).ok_or(filmcraft_edit::EditError::NoTrack(tr))?;
+                let is_audio = def.kind == filmcraft_project::EffectKind::Audio;
+                if (t.kind == TrackKind::Audio) != is_audio {
+                    return Err(bad("track.applyEffect", format!("`{}` does not match track kind", def.name)));
+                }
+                let mut inst = def.instance();
+                resolve_auto_points(&mut inst, (fw, fh), (fw, fh));
+                t.effects.push(inst);
+                Ok(t.effects.len() - 1)
+            })?;
+            Ok(json!({"track": tr.0, "index": idx, "effect": def.id}))
+        }),
+        cmd!("track.removeEffect", "Remove Track Effect", [], None, r#"{"track":"V1"|id,"index":n}"#, has_seq, |s, p| {
+            let tr = track_p(s, p, "track", "track.removeEffect")?.ok_or_else(|| bad("track.removeEffect", "need `track`"))?;
+            let idx = u64_p(p, "index").ok_or_else(|| bad("track.removeEffect", "need `index`"))? as usize;
+            s.edit_sequence("Remove Track Effect", |q, _, _| {
+                let t = q.track_mut(tr).ok_or(filmcraft_edit::EditError::NoTrack(tr))?;
+                if idx < t.effects.len() {
+                    t.effects.remove(idx);
+                }
+                Ok(())
+            })?;
+            Ok(json!({}))
+        }),
+        cmd!("track.setEffectEnabled", "Toggle Track Effect", [], None, r#"{"track":"V1"|id,"index":n,"enabled":bool}"#, has_seq, |s, p| {
+            let tr = track_p(s, p, "track", "track.setEffectEnabled")?.ok_or_else(|| bad("track.setEffectEnabled", "need `track`"))?;
+            let idx = u64_p(p, "index").ok_or_else(|| bad("track.setEffectEnabled", "need `index`"))? as usize;
+            let en = bool_p(p, "enabled").ok_or_else(|| bad("track.setEffectEnabled", "need `enabled`"))?;
+            s.edit_sequence("Toggle Track Effect", |q, _, _| {
+                let t = q.track_mut(tr).ok_or(filmcraft_edit::EditError::NoTrack(tr))?;
+                let e = t.effects.get_mut(idx).ok_or_else(|| bad("track.setEffectEnabled", "no such effect on track"))?;
+                e.enabled = en;
+                Ok(())
+            })?;
+            Ok(json!({}))
+        }),
+        cmd!("track.setParam", "Set Track Effect Parameter", [], None, r#"{"track":"V1"|id,"index":n,"param":str,"value":any}"#, has_seq, |s, p| {
+            let tr = track_p(s, p, "track", "track.setParam")?.ok_or_else(|| bad("track.setParam", "need `track`"))?;
+            let idx = u64_p(p, "index").ok_or_else(|| bad("track.setParam", "need `index`"))? as usize;
+            let pid = str_p(p, "param").ok_or_else(|| bad("track.setParam", "need `param`"))?.to_string();
+            let val = p.get("value").cloned().ok_or_else(|| bad("track.setParam", "need `value`"))?;
+            let merge = bool_p(p, "merge").unwrap_or(false).then(|| format!("trackSetParam:{}:{idx}:{pid}", tr.0));
+            s.edit_sequence_as("Set Track Parameter", merge.as_deref(), |q, _, _| {
+                let t = q.track_mut(tr).ok_or(filmcraft_edit::EditError::NoTrack(tr))?;
+                let e = t.effects.get_mut(idx).ok_or_else(|| bad("track.setParam", "no such effect on track"))?;
+                let prm = e.params.get_mut(&pid).ok_or_else(|| bad("track.setParam", format!("no param `{pid}`")))?;
+                let v = json_to_param(&prm.value, &val).ok_or_else(|| bad("track.setParam", "value has the wrong type"))?;
+                prm.value = v;
+                Ok(())
+            })?;
+            Ok(json!({}))
+        }),
         cmd!("effects.remove", "Remove Effect", [], None, r#"{"clip":id,"index":n}"#, has_seq, |s, p| {
             let c = clip_p(p, "clip").ok_or_else(|| bad("effects.remove", "need `clip`"))?;
             let idx = u64_p(p, "index").ok_or_else(|| bad("effects.remove", "need `index`"))? as usize;
@@ -3895,6 +3959,47 @@ fn build() -> Vec<CommandSpec> {
             let effects = s.active_sequence().and_then(|q| q.find_item(c)).map(|(_, it)| it.effects.clone()).unwrap_or_default();
             s.state.selected_effect = crate::EffectSel::of(c, &effects, new_idx);
             Ok(json!({"index": new_idx}))
+        }),
+        cmd!("effects.bakeAutoReframe", "Bake Auto Reframe to Keyframes", [], None, r#"{"clip":id,"step_frames":n?}"#, has_seq, |s, p| {
+            let c = clip_p(p, "clip").ok_or_else(|| bad("effects.bakeAutoReframe", "need `clip`"))?;
+            let step_frames = u64_p(p, "step_frames").unwrap_or(6).clamp(1, 120) as i64;
+            let mut baked = 0usize;
+            s.edit_sequence("Bake Auto Reframe", |q, _, _| {
+                let (sw, sh, rate) = (q.settings.width as f64, q.settings.height as f64, q.settings.frame_rate);
+                let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
+                let Some(reframe) = it.effect("auto_reframe").cloned() else {
+                    return Err(bad("effects.bakeAutoReframe", "clip has no auto_reframe effect"));
+                };
+                let dur = it.duration.0.max(1);
+                let frame_ticks = rate.tick_of(1).0.max(1);
+                let step = frame_ticks.saturating_mul(step_frames);
+                let mut samples = Vec::new();
+                let mut tk = 0i64;
+                while tk <= dur && samples.len() < 240 {
+                    let t = it.effect_time_at(it.start + Tick(tk));
+                    let off = reframe.param("offset").map(|pr| pr.vec2_at(t)).unwrap_or(filmcraft_geom::Vec2::ZERO);
+                    let pos = filmcraft_geom::Vec2::new(
+                        sw * 0.5 + if off.x.is_finite() { off.x } else { 0.0 },
+                        sh * 0.5 + if off.y.is_finite() { off.y } else { 0.0 },
+                    );
+                    samples.push((t, pos));
+                    tk = tk.saturating_add(step);
+                }
+                if let Some(motion) = it.effect_mut("motion")
+                    && let Some(pos_param) = motion.param_mut("position")
+                {
+                    baked = samples.len();
+                    for (t, pos) in samples {
+                        pos_param.put_keyframe(t, ParamValue::Vec2(pos));
+                    }
+                }
+                if let Some(ar) = it.effect_mut("auto_reframe") {
+                    ar.enabled = false;
+                }
+                it.sync_vfx_graph_from_effects();
+                Ok(())
+            })?;
+            Ok(json!({"keyframes": baked}))
         }),
         CommandSpec {
             id: "effects.select",
@@ -4495,6 +4600,28 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
                 if let Some(x) = f64_p(p, "outInfluence") {
                     k.out_influence = x.clamp(0.01, 1.0);
                 }
+                if let Some(v) = p.get("spatialIn") {
+                    if v.is_null() {
+                        k.spatial_in = None;
+                    } else if let Some(arr) = v.as_array().filter(|a| a.len() == 2)
+                        && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+                        && x.is_finite()
+                        && y.is_finite()
+                    {
+                        k.spatial_in = Some([x, y]);
+                    }
+                }
+                if let Some(v) = p.get("spatialOut") {
+                    if v.is_null() {
+                        k.spatial_out = None;
+                    } else if let Some(arr) = v.as_array().filter(|a| a.len() == 2)
+                        && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+                        && x.is_finite()
+                        && y.is_finite()
+                    {
+                        k.spatial_out = Some([x, y]);
+                    }
+                }
             }
             _ => {
                 let at = mtime.unwrap_or(mt_now);
@@ -4611,6 +4738,23 @@ pub(crate) fn json_to_param(template: &ParamValue, v: &Value) -> Option<ParamVal
             }
             ParamValue::Curve(pts)
         }
+        ParamValue::Gradient(_) => {
+            let arr = v.as_array()?;
+            let mut stops = Vec::with_capacity(arr.len().min(64));
+            for item in arr.iter().take(64) {
+                let pos = item.get("pos")?.as_f64()? as f32;
+                let c = item.get("color")?.as_array()?;
+                if c.len() != 4 {
+                    return None;
+                }
+                let color = [c[0].as_f64()? as f32, c[1].as_f64()? as f32, c[2].as_f64()? as f32, c[3].as_f64()? as f32];
+                if !pos.is_finite() || !color.iter().all(|x| x.is_finite()) {
+                    return None;
+                }
+                stops.push(filmcraft_project::GradientStop { pos: pos.clamp(0.0, 1.0), color });
+            }
+            ParamValue::Gradient(stops)
+        }
     })
 }
 
@@ -4624,6 +4768,7 @@ fn param_value_to_json(value: &ParamValue) -> Value {
         ParamValue::Choice(value) => json!(value),
         ParamValue::Text(value) => json!(value),
         ParamValue::Curve(value) => json!(value),
+        ParamValue::Gradient(stops) => json!(stops.iter().map(|s| json!({"pos": s.pos, "color": s.color})).collect::<Vec<_>>()),
         ParamValue::Path(value) => crate::masks::path_to_json(value),
     }
 }
@@ -4988,6 +5133,7 @@ fn param_info(p: &filmcraft_project::ParamDef) -> Value {
         K::Text => "text",
         K::Curve { .. } => "curve",
         K::Wheel => "wheel",
+        K::Gradient => "gradient",
         K::Path => "path",
     };
     j["type"] = json!(ty);
@@ -5234,6 +5380,16 @@ fn set_transition(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(r) = p.get("reverse").and_then(Value::as_bool) {
         cur.reverse = r;
+    }
+    if let Some(sp) = p.get("startPct").or_else(|| p.get("start_pct")).and_then(Value::as_f64)
+        && sp.is_finite()
+    {
+        cur.effect.params.insert("start_pct".into(), filmcraft_project::Param::new(filmcraft_project::ParamValue::Float(sp.clamp(0.0, 1.0))));
+    }
+    if let Some(ep) = p.get("endPct").or_else(|| p.get("end_pct")).and_then(Value::as_f64)
+        && ep.is_finite()
+    {
+        cur.effect.params.insert("end_pct".into(), filmcraft_project::Param::new(filmcraft_project::ParamValue::Float(ep.clamp(0.0, 1.0))));
     }
     let name = cur.effect.def().map_or("Transition", |d| d.name).to_string();
     if bool_p(p, "begin").unwrap_or(false) {

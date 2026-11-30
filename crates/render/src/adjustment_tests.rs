@@ -472,7 +472,7 @@ fn a_gpu_adjustment_layer_plans_as_an_adjust_step() {
         let plan = crate::plan::plan_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL, &s.map);
         let crate::plan::FramePlan::Composite { steps, .. } = &plan else { panic!("at {scale}: not planned as steps") };
         assert!(
-            steps.iter().any(|st| matches!(st, crate::plan::PlanStep::Adjust { ops } if ops.len() == 3)),
+            steps.iter().any(|st| matches!(st, crate::plan::PlanStep::Adjust { ops, .. } if ops.len() == 3)),
             "at {scale}: no Adjust step with the three effects"
         );
         let got = crate::plan::execute_cpu(&plan);
@@ -499,16 +499,8 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
         fx(&mut s, adj, "invert");
         (s, adj)
     };
-    let multiply = filmcraft_project::effect::BLEND_MODES.iter().position(|b| *b == "Multiply").unwrap() as u32;
     let cases: Vec<(&str, Box<dyn Fn(&mut Scene, ClipId)>)> = vec![
         ("an effect without a GPU implementation", Box::new(|s, a| fx(s, a, "emboss"))),
-        (
-            "a Transform that shrinks the frame (the CPU's mip path)",
-            Box::new(|s, a| {
-                fx(s, a, "transform");
-                set(s, a, "transform", "scale_height", ParamValue::Float(40.0));
-            }),
-        ),
         (
             "a Transform with a shutter angle (motion blur)",
             Box::new(|s, a| {
@@ -517,8 +509,6 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
                 set(s, a, "transform", "shutter_angle", ParamValue::Float(180.0));
             }),
         ),
-        ("opacity 50 %", Box::new(|s, a| set(s, a, "opacity", "opacity", ParamValue::Float(50.0)))),
-        ("Multiply", Box::new(move |s, a| set(s, a, "opacity", "blend", ParamValue::Choice(multiply)))),
         ("Motion at 50 %", Box::new(|s, a| set(s, a, "motion", "scale", ParamValue::Float(50.0)))),
     ];
     for scale in [1.0, 0.5] {
@@ -602,7 +592,7 @@ fn a_push_under_an_adjustment_layer_plans_the_push_then_the_adjustment() {
                 let plan = crate::plan::plan_frame(&s.p, s.seq, R.tick_of(f), opts, crate::plan::DeviceCaps::ALL, &s.map);
                 let crate::plan::FramePlan::Composite { steps, .. } = &plan else { panic!("{what}: not planned as steps") };
                 assert!(
-                    matches!(steps.as_slice(), [crate::plan::PlanStep::Transition { .. }, crate::plan::PlanStep::Adjust { ops }] if ops.len() == 2),
+                    matches!(steps.as_slice(), [crate::plan::PlanStep::Transition { .. }, crate::plan::PlanStep::Adjust { ops, .. }] if ops.len() == 2),
                     "{what}: not the Push and then the adjustment layer"
                 );
                 let d = max_diff(&crate::plan::execute_cpu(&plan), &render_sequence(&s.p, s.seq, R.tick_of(f), opts, &s.map));

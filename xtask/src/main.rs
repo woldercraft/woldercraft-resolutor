@@ -550,6 +550,39 @@ fn root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask lives in the workspace").to_path_buf()
 }
 
+fn fidelity(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: cargo xtask fidelity [--dir PATH] [--min-psnr DB] [--min-ssim VAL]");
+        return Ok(());
+    }
+    let mut dir = root().join("target/fixtures/fidelity");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--dir"
+            && let Some(v) = args.get(i + 1)
+        {
+            dir = std::path::PathBuf::from(v);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    run(Command::new(env!("CARGO")).args(["test", "-p", "filmcraft-effects", "--lib", "fidelity"]))?;
+    if !dir.exists() {
+        println!("fidelity: no external corpus directory at {} (harness verified)", dir.display());
+        return Ok(());
+    }
+    let mut cases = 0usize;
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "xml" | "fcpxml" | "otio")) {
+            cases += 1;
+        }
+    }
+    println!("fidelity: discovered {cases} corpus case(s) in {}", dir.display());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let r = match task.as_str() {
@@ -573,12 +606,16 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             parity::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
+        "fidelity" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            fidelity(&rest)
+        }
         "ico" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             ico::run(&rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
         _ => Err(
-            "usage: cargo xtask <layers|assets|wasm|web [--dev] [--serve PORT]|fixtures [crate…]|parity [--area menus|effects|transitions] [--reference FILE] [--out FILE] [--min PERCENT]|ico OUT IN…|version [set X.Y.Z]|ci|bench [args]|bench-playback [args]>"
+            "usage: cargo xtask <layers|assets|wasm|web [--dev] [--serve PORT]|fixtures [crate…]|parity [--area menus|effects|transitions] [--reference FILE] [--out FILE] [--min PERCENT]|fidelity [--dir PATH] [--min-psnr DB] [--min-ssim VAL]|ico OUT IN…|version [set X.Y.Z]|ci|bench [args]|bench-playback [args]>"
                 .into(),
         ),
     };

@@ -186,12 +186,52 @@ pub struct HslSecondaryParams {
     pub blur_ry: Vec<u32>,
 }
 
-/// Precomputed mask coverage for [`FxOp::Masked`].
+/// Precomputed or flattened mask coverage for [`FxOp::Masked`] and [`FxOp::OpacityMask`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskCoverage {
     pub w: u32,
     pub h: u32,
     pub cov: Arc<Vec<f32>>,
+    pub flat: Option<Arc<Vec<crate::mask::FlatMask>>>,
+}
+
+impl MaskCoverage {
+    pub fn from_cov(w: u32, h: u32, cov: Arc<Vec<f32>>) -> Self {
+        Self { w, h, cov, flat: None }
+    }
+
+    pub fn from_flat(w: u32, h: u32, flat: Arc<Vec<crate::mask::FlatMask>>) -> Self {
+        Self { w, h, cov: Arc::new(Vec::new()), flat: Some(flat) }
+    }
+
+    pub fn is_valid_for(&self, w: u32, h: u32) -> bool {
+        self.w == w && self.h == h && (self.flat.is_some() || self.cov.len() == (w as usize).saturating_mul(h as usize))
+    }
+
+    pub fn is_finite(&self) -> bool {
+        let flat_ok = self.flat.as_ref().is_none_or(|ms| {
+            ms.iter().all(|m| {
+                m.feather.is_finite()
+                    && m.feather_balance.is_finite()
+                    && m.expansion.is_finite()
+                    && m.opacity.is_finite()
+                    && m.pts.iter().flatten().all(|v| v.is_finite())
+            })
+        });
+        flat_ok && self.cov.iter().all(|v| v.is_finite())
+    }
+
+    pub fn resolve_cov(&self) -> std::borrow::Cow<'_, [f32]> {
+        if !self.cov.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.cov);
+        }
+        if let Some(flat) = &self.flat
+            && let Some(cov) = crate::mask::coverage(flat, self.w as usize, self.h as usize)
+        {
+            return std::borrow::Cow::Owned(cov);
+        }
+        std::borrow::Cow::Owned(vec![1.0; (self.w as usize).saturating_mul(self.h as usize)])
+    }
 }
 
 /// A bilinear resample of the working image through an affine map (`Image::transformed` at a
@@ -257,6 +297,16 @@ pub enum FxOp {
         key: [f32; 3],
         sim: f32,
         reverse: bool,
+    },
+    ColorKey {
+        kycc: [f32; 3],
+        tol: f32,
+        soft: f32,
+    },
+    LumaKey {
+        th: f32,
+        cut: f32,
+        invert: bool,
     },
     Gamma {
         g: f32,
@@ -335,6 +385,66 @@ pub enum FxOp {
         dy: f32,
         blend: f32,
     },
+    CornerPin {
+        inv: Option<[f32; 9]>,
+        w: f32,
+        h: f32,
+    },
+    Mosaic {
+        bw: f32,
+        bh: f32,
+        nx: u32,
+        ny: u32,
+        soft: f32,
+    },
+    Twirl {
+        cx: f32,
+        cy: f32,
+        ang: f32,
+        rad: f32,
+    },
+    WaveWarp {
+        hgt: f32,
+        wid: f32,
+        ux: f32,
+        uy: f32,
+        phase: f32,
+    },
+    LensDistortion {
+        k: f32,
+        cx: f32,
+        cy: f32,
+        norm: f32,
+    },
+    Spherize {
+        cx: f32,
+        cy: f32,
+        r: f32,
+    },
+    DropShadow {
+        dx: f32,
+        dy: f32,
+        color: [f32; 3],
+        opacity: f32,
+        rx: Vec<u32>,
+        ry: Vec<u32>,
+        only: bool,
+    },
+    Basic3d {
+        n: [f32; 3],
+        u: [f32; 3],
+        v: [f32; 3],
+        focal: f32,
+        z0: f32,
+    },
+    Noise {
+        amt: f32,
+        colored: bool,
+        clip: bool,
+        grain: f32,
+        seed: u32,
+    },
+    UltraKey(Box<UltraKeyOp>),
     /// ASC CDL on display-encoded colour (slope, offset, power, saturation).
     AscCdl {
         slope: [f32; 3],
@@ -382,6 +492,75 @@ pub enum FxOp {
         inner: Box<FxOp>,
         mask: MaskCoverage,
     },
+    /// Clip opacity masks scaling premultiplied pixels (`img *= coverage`).
+    OpacityMask(MaskCoverage),
+    /// Adjustment layer mix (`lerp(orig, adj, opacity * mask)`).
+    AdjustMix {
+        inner: Vec<FxOp>,
+        opacity: f32,
+        mask: Option<MaskCoverage>,
+    },
+    /// EffectCraft Glow (bright-pass extract -> separable blur -> Add/Behind/Only combine).
+    EcGlow {
+        thr: f32,
+        intensity: f32,
+        alpha_based: bool,
+        use_colors: bool,
+        ca: [f32; 3],
+        cb: [f32; 3],
+        looping: u32,
+        loops: f32,
+        phase: f32,
+        mid: f32,
+        mode: u32,
+        rx: Vec<u32>,
+        ry: Vec<u32>,
+    },
+    /// EffectCraft Turbulent Displace (value-noise / fBm displacement).
+    EcTurbulentDisplace {
+        kind: u32,
+        amount: f32,
+        size: f32,
+        off_x: f32,
+        off_y: f32,
+        octaves: f32,
+        evo: f32,
+        cycle: f32,
+        seed: u32,
+        pin: u32,
+        locked: bool,
+    },
+    /// Compiled Fusion-style VFX DAG executed in virtual GPU slots.
+    VfxDag(Arc<crate::vfx_dag::VfxDagOp>),
+}
+
+/// Boxed payload for [`FxOp::UltraKey`] so the enum stays small on the stack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UltraKeyOp {
+    pub k: [f32; 3],
+    pub kmag2: f32,
+    pub highlight: f32,
+    pub shadow: f32,
+    pub tol: f32,
+    pub pedestal: f32,
+    pub gain: f32,
+    pub output: u32,
+    pub dom: u32,
+    pub choke: f32,
+    pub choke_rx: Vec<u32>,
+    pub choke_ry: Vec<u32>,
+    pub soften_rx: Vec<u32>,
+    pub soften_ry: Vec<u32>,
+    pub contrast: f32,
+    pub mid: f32,
+    pub spill: f32,
+    pub desat: f32,
+    pub range: f32,
+    pub sluma: f32,
+    pub cc: bool,
+    pub cc_s: f32,
+    pub cc_h: f32,
+    pub cc_l: f32,
 }
 
 /// Boxed payload for [`FxOp::Lumetri`] so the enum stays small on the stack.
@@ -459,6 +638,9 @@ pub const GPU_EFFECTS: &[&str] = &[
     "leave_color",
     "change_to_color",
     "color_pass",
+    "color_key",
+    "luma_key",
+    "ultra_key",
     "gamma_correction",
     "levels",
     "extract",
@@ -479,6 +661,18 @@ pub const GPU_EFFECTS: &[&str] = &[
     "vertical_flip",
     "mirror",
     "offset",
+    "corner_pin",
+    "mosaic",
+    "mosaic_legacy",
+    "twirl",
+    "twirl_legacy",
+    "wave_warp",
+    "lens_distortion",
+    "spherize",
+    "drop_shadow",
+    "basic_3d",
+    "noise",
+    "noise_legacy",
     "asc_cdl",
     "channel_mix",
     "color_replace",
@@ -487,14 +681,17 @@ pub const GPU_EFFECTS: &[&str] = &[
     "video_limiter",
     "lumetri",
     "ec.blur.gaussian",
+    "ec.blur.fastbox",
     "ec.blur.directional",
     "ec.blur.sharpen",
     "ec.blur.unsharp",
+    "ec.stylize.glow",
     "ec.color.tint",
     "ec.color.levels",
     "ec.stylize.posterize",
     "ec.distort.mirror",
     "ec.distort.offset",
+    "ec.distort.turbulentdisplace",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -647,6 +844,12 @@ impl FxOp {
                 let key = color(e, "color", cx);
                 FxOp::ColorPass { key: [key[0], key[1], key[2]], sim: f(e, "similarity", cx) / 100.0, reverse: b(e, "reverse") }
             }
+            "color_key" => {
+                let kc = color(e, "color", cx);
+                let kycc = filmcraft_color::rgb_to_ycbcr(kc[0], kc[1], kc[2], filmcraft_color::Matrix::Bt709);
+                FxOp::ColorKey { kycc, tol: f(e, "tolerance", cx) / 255.0 * 0.6 + 0.01, soft: f(e, "feather", cx) / 50.0 * 0.2 + 0.01 }
+            }
+            "luma_key" => FxOp::LumaKey { th: f(e, "threshold", cx) / 100.0, cut: f(e, "cutoff", cx) / 100.0, invert: b(e, "invert") },
             "gamma_correction" => FxOp::Gamma { g: f(e, "gamma", cx) / 10.0 },
             "levels" => {
                 let ib = f(e, "in_black", cx) / 255.0;
@@ -793,6 +996,169 @@ impl FxOp {
                 let s = point(e, "shift", cx, &img);
                 let (dx, dy) = (s.x - w as f64 / 2.0, s.y - h as f64 / 2.0);
                 FxOp::Offset { dx: dx.rem_euclid(w.max(1) as f64) as f32, dy: dy.rem_euclid(h.max(1) as f64) as f32, blend: f(e, "blend", cx) / 100.0 }
+            }
+            "corner_pin" => {
+                let img = Image { w, h, px: Vec::new() };
+                let (wf, hf) = (w as f64, h as f64);
+                let q = [
+                    crate::vfx::pv(e, "upper_left", cx, &img),
+                    crate::vfx::pv(e, "upper_right", cx, &img),
+                    crate::vfx::pv(e, "lower_right", cx, &img),
+                    crate::vfx::pv(e, "lower_left", cx, &img),
+                ];
+                let ident = [
+                    filmcraft_geom::Vec2::new(0.0, 0.0),
+                    filmcraft_geom::Vec2::new(wf, 0.0),
+                    filmcraft_geom::Vec2::new(wf, hf),
+                    filmcraft_geom::Vec2::new(0.0, hf),
+                ];
+                let inv = if q.iter().zip(&ident).all(|(a, b)| (*a - *b).length() < 1e-6) {
+                    None
+                } else {
+                    crate::vfx::distort::h_inverse(&crate::vfx::distort::square_to_quad(q)).map(|m| m.map(|v| v as f32))
+                };
+                FxOp::CornerPin { inv, w: w as f32, h: h as f32 }
+            }
+            "mosaic" | "mosaic_legacy" => {
+                let bx = crate::vfx::fv(e, "horizontal", cx).max(1.0);
+                let by = crate::vfx::fv(e, "vertical", cx).max(1.0);
+                let soft = (crate::vfx::fv(e, "softness", cx) / 100.0).clamp(0.0, 1.0);
+                let bw = (w as f32 / bx).max(1.0);
+                let bh = (h as f32 / by).max(1.0);
+                let nx = (w as f32 / bw).ceil().max(1.0) as u32;
+                let ny = (h as f32 / bh).ceil().max(1.0) as u32;
+                FxOp::Mosaic { bw, bh, nx, ny, soft }
+            }
+            "twirl" | "twirl_legacy" => {
+                let img = Image { w, h, px: Vec::new() };
+                let c = point(e, "center", cx, &img);
+                let ang = (f(e, "angle", cx) as f64).to_radians() as f32;
+                let rad = (f(e, "radius", cx) as f64 / 100.0 * (w.min(h) as f64)) as f32;
+                FxOp::Twirl { cx: c.x as f32, cy: c.y as f32, ang, rad }
+            }
+            "wave_warp" => {
+                let hgt = f(e, "height", cx) * cx.px_scale;
+                let wid = (f(e, "width", cx) * cx.px_scale).max(1.0);
+                let dir = (f(e, "direction", cx) as f64).to_radians();
+                let phase = (cx.seconds * f(e, "speed", cx) as f64 * std::f64::consts::TAU).rem_euclid(std::f64::consts::TAU) as f32;
+                FxOp::WaveWarp { hgt, wid, ux: dir.sin() as f32, uy: (-dir.cos()) as f32, phase }
+            }
+            "lens_distortion" => {
+                let k = f(e, "curvature", cx) / 100.0;
+                let cxp = (w as f64 / 2.0 + f(e, "h_decentering", cx) as f64 / 100.0 * w as f64 / 2.0) as f32;
+                let cyp = (h as f64 / 2.0 + f(e, "v_decentering", cx) as f64 / 100.0 * h as f64 / 2.0) as f32;
+                let norm = ((w as f64 / 2.0).hypot(h as f64 / 2.0)) as f32;
+                FxOp::LensDistortion { k, cx: cxp, cy: cyp, norm }
+            }
+            "spherize" => {
+                let img = Image { w, h, px: Vec::new() };
+                let r = crate::vfx::fv(e, "radius", cx) * cx.px_scale;
+                let c = crate::vfx::pv(e, "center", cx, &img);
+                FxOp::Spherize { cx: c.x as f32, cy: c.y as f32, r }
+            }
+            "drop_shadow" => {
+                let c = color(e, "color", cx);
+                let opacity = f(e, "opacity", cx) / 100.0;
+                let dir = (f(e, "direction", cx) as f64).to_radians();
+                let dist = f(e, "distance", cx) as f64 * cx.px_scale as f64;
+                let soft = f(e, "softness", cx) * cx.px_scale * 0.5;
+                let only = b(e, "only");
+                let (dx, dy) = ((dir.sin() * dist) as f32, (-dir.cos() * dist) as f32);
+                let (rx, ry) = if soft > 0.3 { gaussian_boxes(w, h, soft, soft) } else { (Vec::new(), Vec::new()) };
+                FxOp::DropShadow { dx, dy, color: dec([c[0], c[1], c[2]]), opacity, rx, ry, only }
+            }
+            "basic_3d" => {
+                let sw = (f(e, "swivel", cx) as f64).to_radians();
+                let tl = (f(e, "tilt", cx) as f64).to_radians();
+                let dist = f(e, "distance", cx) as f64 * cx.px_scale as f64;
+                let focal = (w.max(h) as f64 * 1.2) as f32;
+                let (ss, cs) = sw.sin_cos();
+                let (st, ct) = tl.sin_cos();
+                let n = [(ss * ct) as f32, (-st) as f32, (cs * ct) as f32];
+                let u = [cs as f32, 0.0, (-ss) as f32];
+                let v = [(ss * st) as f32, ct as f32, (cs * st) as f32];
+                let z0 = focal + (dist * 10.0) as f32;
+                FxOp::Basic3d { n, u, v, focal, z0 }
+            }
+            "noise" | "noise_legacy" => {
+                let amt = crate::vfx::fv(e, "amount", cx) / 100.0;
+                let colored = crate::vfx::bv(e, "color");
+                let clip = crate::vfx::bv(e, "clip");
+                let grain = (crate::vfx::fv(e, "grain_size", cx).max(1.0) * cx.px_scale).max(1.0);
+                let frame = crate::effects::noise_frame_seed(cx);
+                let seed = (frame ^ (frame >> 32)) as u32;
+                FxOp::Noise { amt, colored, clip, grain, seed }
+            }
+            "ultra_key" => {
+                use crate::vfx::{chv, cv, fv};
+                let kc = cv(e, "key_color", cx);
+                let k = filmcraft_color::rgb_to_ycbcr(kc[0], kc[1], kc[2], filmcraft_color::Matrix::Bt709);
+                let kmag2 = (k[1] * k[1] + k[2] * k[2]).max(1e-6);
+                let setting = chv(e, "setting");
+                let preset = filmcraft_project::effect::ultra_key_setting(setting);
+                let pf = |id: &str, fallback: f32| preset.and_then(|rows| rows.iter().find(|(k, _)| *k == id).map(|(_, v)| *v as f32)).unwrap_or(fallback);
+                let transparency = pf("transparency", fv(e, "transparency", cx)) / 100.0;
+                let highlight = pf("highlight", fv(e, "highlight", cx)) / 100.0;
+                let shadow = pf("shadow", fv(e, "shadow", cx)) / 100.0;
+                let tol = 0.08 + pf("tolerance", fv(e, "tolerance", cx)) / 100.0 * 0.5;
+                let pedestal = (pf("pedestal", fv(e, "pedestal", cx)) / 100.0 * 0.3).min(0.9);
+                let gain = 1.0 + 2.0 * transparency;
+                let output = chv(e, "output");
+                let dom = if kc[1] >= kc[0] && kc[1] >= kc[2] {
+                    1
+                } else if kc[2] >= kc[0] {
+                    2
+                } else {
+                    0
+                };
+                let choke = pf("choke", fv(e, "choke", cx)) / 100.0;
+                let (choke_rx, choke_ry) = if choke > 0.0 {
+                    let r = (choke * 4.0 * cx.px_scale).max(0.5);
+                    gaussian_boxes(w, h, r, r)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let soften = pf("soften", fv(e, "soften", cx)) / 100.0;
+                let (soften_rx, soften_ry) = if soften > 0.0 {
+                    let r = soften * 10.0 * cx.px_scale;
+                    gaussian_boxes(w, h, r, r)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let contrast = pf("contrast", fv(e, "contrast", cx)) / 100.0;
+                let mid = pf("mid_point", fv(e, "mid_point", cx)) / 100.0;
+                let spill = pf("spill", fv(e, "spill", cx)) / 100.0;
+                let desat = pf("desaturate", fv(e, "desaturate", cx)) / 100.0;
+                let range = pf("range", fv(e, "range", cx)) / 100.0;
+                let sluma = pf("spill_luma", fv(e, "spill_luma", cx)) / 100.0;
+                let (cc_s, cc_h, cc_l) = (fv(e, "cc_saturation", cx) / 100.0, fv(e, "cc_hue", cx) / 360.0, fv(e, "cc_luminance", cx) / 100.0);
+                let cc = (cc_s - 1.0).abs() > 1e-4 || cc_h.abs() > 1e-6 || (cc_l - 1.0).abs() > 1e-4;
+                FxOp::UltraKey(Box::new(UltraKeyOp {
+                    k,
+                    kmag2,
+                    highlight,
+                    shadow,
+                    tol,
+                    pedestal,
+                    gain,
+                    output,
+                    dom,
+                    choke,
+                    choke_rx,
+                    choke_ry,
+                    soften_rx,
+                    soften_ry,
+                    contrast,
+                    mid,
+                    spill,
+                    desat,
+                    range,
+                    sluma,
+                    cc,
+                    cc_s,
+                    cc_h,
+                    cc_l,
+                }))
             }
             "asc_cdl" => {
                 use crate::vfx::fv;
@@ -1055,6 +1421,25 @@ impl FxOp {
                 let (rx, ry) = gaussian_boxes(w, h, if dims == 2 { 0.0 } else { r }, if dims == 1 { 0.0 } else { r });
                 FxOp::Gaussian { rx, ry, repeat: b(e, "repeatEdge") }
             }
+            "ec.blur.fastbox" => {
+                let radius = (f(e, "radius", cx) * cx.px_scale).max(0.0);
+                if !radius.is_finite() {
+                    return None;
+                }
+                let r = radius.floor() as u32;
+                let frac = radius - r as f32;
+                if frac >= 1e-4 {
+                    // Fractional box radius uses linear interpolation between r and r+1 on CPU.
+                    return None;
+                }
+                let cap = (4 * w.max(h).max(8)) as u32;
+                let r = r.min(cap);
+                let it = (f(e, "iterations", cx).round() as usize).clamp(1, 50);
+                let dims = choice(e, "dimensions");
+                let rx = if dims == 2 || r == 0 { Vec::new() } else { vec![r; it] };
+                let ry = if dims == 1 || r == 0 { Vec::new() } else { vec![r; it] };
+                FxOp::Gaussian { rx, ry, repeat: b(e, "repeatEdge") }
+            }
             "ec.blur.directional" => {
                 let len = f(e, "length", cx) * cx.px_scale;
                 let dir = (f(e, "direction", cx) as f64).to_radians();
@@ -1091,6 +1476,33 @@ impl FxOp {
                 FxOp::Levels { ib, iw, ob: f(e, "outBlack", cx), ow: f(e, "outWhite", cx), g: 1.0 / f(e, "gamma", cx).max(0.01) }
             }
             "ec.stylize.posterize" => FxOp::Posterize { n: f(e, "level", cx).round().clamp(2.0, 255.0) - 1.0 },
+            "ec.stylize.glow" => {
+                // Arbitrary Map or custom composite blend modes fall back to EffectCraft CPU.
+                if choice(e, "colors") >= 2 || (e.param("glowOperation").is_some() && choice(e, "glowOperation") != 1) {
+                    return None;
+                }
+                let radius = (f(e, "radius", cx) * cx.px_scale).max(0.0);
+                let s = (radius * 0.4).max(0.0);
+                let dims = choice(e, "glowDimensions");
+                let (rx, ry) = gaussian_boxes(w, h, if dims == 2 { 0.0 } else { s }, if dims == 1 { 0.0 } else { s });
+                let ca = color(e, "colorA", cx);
+                let cb = color(e, "colorB", cx);
+                FxOp::EcGlow {
+                    thr: f(e, "threshold", cx) / 100.0,
+                    intensity: f(e, "intensity", cx),
+                    alpha_based: choice(e, "based") == 0,
+                    use_colors: choice(e, "colors") == 1,
+                    ca: [ca[0], ca[1], ca[2]],
+                    cb: [cb[0], cb[1], cb[2]],
+                    looping: choice(e, "colorLooping"),
+                    loops: f(e, "colorLoops", cx),
+                    phase: f(e, "colorPhase", cx) / 360.0,
+                    mid: f(e, "abMidpoint", cx) / 100.0,
+                    mode: choice(e, "operation"),
+                    rx,
+                    ry,
+                }
+            }
             "ec.distort.mirror" => {
                 let img = Image { w, h, px: Vec::new() };
                 let c = point(e, "center", cx, &img);
@@ -1103,6 +1515,31 @@ impl FxOp {
                 let (dx, dy) = (s.x - w as f64 / 2.0, s.y - h as f64 / 2.0);
                 FxOp::Offset { dx: dx.rem_euclid(w.max(1) as f64) as f32, dy: dy.rem_euclid(h.max(1) as f64) as f32, blend: f(e, "blend", cx) / 100.0 }
             }
+            "ec.distort.turbulentdisplace" => {
+                let amount = f(e, "amount", cx) * cx.px_scale;
+                let resize = e.param("resizeLayer").and_then(|p| p.value.as_bool()).unwrap_or(false);
+                if resize && amount.abs() >= 1e-6 {
+                    return None;
+                }
+                let kind = choice(e, "displacement");
+                let size = (f(e, "size", cx) * cx.px_scale).max(1.0);
+                let img = Image { w, h, px: Vec::new() };
+                let off = point(e, "offset", cx, &img);
+                let octaves = f(e, "complexity", cx).clamp(1.0, 10.0);
+                let evo = f(e, "evolution", cx) / 360.0;
+                let cycle_on = e.param("evolutionOptions/cycleEvolution").and_then(|p| p.value.as_bool()).unwrap_or(false);
+                let cycle = if cycle_on { f(e, "evolutionOptions/cycle", cx).round().max(1.0) } else { 0.0 };
+                let rand_seed = f(e, "evolutionOptions/randomSeed", cx) as i64 as u32;
+                let base_seed = cx.env.map_or(0u32, |env| {
+                    let k = env.clip_key();
+                    ((k ^ (k >> 32)) as u32) | 1
+                });
+                let seed = (base_seed ^ 0x7d15).wrapping_add(rand_seed.wrapping_mul(0x9e37_79b9));
+                let pin_raw = choice(e, "pinning");
+                let locked = pin_raw >= 8;
+                let pin = if locked { pin_raw - 7 } else { pin_raw };
+                FxOp::EcTurbulentDisplace { kind, amount, size, off_x: off.x as f32, off_y: off.y as f32, octaves, evo, cycle, seed, pin, locked }
+            }
             _ => return None,
         })
     }
@@ -1111,18 +1548,20 @@ impl FxOp {
     pub fn eval_masked(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<FxOp> {
         let mut op = Self::eval(e, cx, w, h)?;
         let masks_on = e.param("masks_on").and_then(|p| p.value.as_bool()).unwrap_or(true);
-        if masks_on && let Some(cov) = crate::mask::effect_coverage(&e.masks, cx.t, cx.px_scale, w, h) {
-            let mask = MaskCoverage { w: w as u32, h: h as u32, cov: Arc::new(cov) };
-            if let FxOp::Lumetri(ref mut lum) = op
-                && (lum.hsl.as_ref().is_some_and(|h| h.key_scope == 0) || lum.show_mask > 0 || lum.key_gain < 0.9999)
-            {
-                lum.node_mask = Some(mask);
-                return Some(op);
+        if masks_on && !e.masks.is_empty() {
+            let flat = crate::mask::prepare(&e.masks, cx.t, cx.px_scale);
+            if flat.iter().any(|m| m.mode != filmcraft_project::MaskMode::None) {
+                let mask = MaskCoverage::from_flat(w as u32, h as u32, Arc::new(flat));
+                if let FxOp::Lumetri(ref mut lum) = op
+                    && (lum.hsl.as_ref().is_some_and(|h| h.key_scope == 0) || lum.show_mask > 0 || lum.key_gain < 0.9999)
+                {
+                    lum.node_mask = Some(mask);
+                    return Some(op);
+                }
+                return Some(FxOp::Masked { inner: Box::new(op), mask });
             }
-            Some(FxOp::Masked { inner: Box::new(op), mask })
-        } else {
-            Some(op)
         }
+        Some(op)
     }
 
     fn crop_rect(w: usize, h: usize, l: f32, t: f32, r: f32, b: f32, feather: f32) -> FxOp {
@@ -1145,6 +1584,8 @@ impl FxOp {
             FxOp::LeaveColor { amount, key_hue, tol, soft } => fin(&[*amount, *key_hue, *tol, *soft]),
             FxOp::ChangeToColor { from_hue, to_hue, tol, soft } => fin(&[*from_hue, *to_hue, *tol, *soft]),
             FxOp::ColorPass { key, sim, .. } => fin(key) && sim.is_finite(),
+            FxOp::ColorKey { kycc, tol, soft } => fin(kycc) && tol.is_finite() && soft.is_finite() && *soft > 0.0,
+            FxOp::LumaKey { th, cut, .. } => th.is_finite() && cut.is_finite(),
             FxOp::Gamma { g } => g.is_finite(),
             FxOp::Levels { ib, iw, ob, ow, g } => fin(&[*ib, *iw, *ob, *ow, *g]),
             FxOp::Extract { lo, hi, soft, .. } => fin(&[*lo, *hi, *soft]),
@@ -1156,12 +1597,51 @@ impl FxOp {
             FxOp::Unsharp { amount, threshold, .. } => fin(&[*amount, *threshold]),
             FxOp::Crop { x0, x1, y0, y1, feather } => fin(&[*x0, *x1, *y0, *y1, *feather]),
             FxOp::Resample(r) => {
-                r.rect[0] != u32::MAX
-                    && r.opacity.is_finite()
-                    && r.inv.as_ref().is_none_or(|m| [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7))
+                r.opacity.is_finite()
+                    && r.inv.as_ref().is_none_or(|m| {
+                        [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7)
+                            && (r.rect[0] != u32::MAX || {
+                                let sx = (m.a * m.a + m.b * m.b).sqrt();
+                                let sy = (m.c * m.c + m.d * m.d).sqrt();
+                                let min = 1.0 / sx.min(sy).max(1e-6);
+                                min.is_finite() && min < 1e6
+                            })
+                    })
             }
             FxOp::Mirror { cx, cy, nx, ny } => fin(&[*cx, *cy, *nx, *ny]),
             FxOp::Offset { dx, dy, blend } => fin(&[*dx, *dy, *blend]),
+            FxOp::CornerPin { inv, w, h } => inv.as_ref().is_none_or(|m| fin(m)) && w.is_finite() && h.is_finite(),
+            FxOp::Mosaic { bw, bh, nx, ny, soft } => bw.is_finite() && bh.is_finite() && *bw >= 1.0 && *bh >= 1.0 && *nx >= 1 && *ny >= 1 && soft.is_finite(),
+            FxOp::Twirl { cx, cy, ang, rad } => fin(&[*cx, *cy, *ang, *rad]),
+            FxOp::WaveWarp { hgt, wid, ux, uy, phase } => fin(&[*hgt, *wid, *ux, *uy, *phase]) && *wid >= 1.0,
+            FxOp::LensDistortion { k, cx, cy, norm } => fin(&[*k, *cx, *cy, *norm]) && *norm > 0.0,
+            FxOp::Spherize { cx, cy, r } => fin(&[*cx, *cy, *r]),
+            FxOp::DropShadow { dx, dy, color, opacity, .. } => fin(&[*dx, *dy, *opacity]) && fin(color),
+            FxOp::Basic3d { n, u, v, focal, z0 } => fin(n) && fin(u) && fin(v) && focal.is_finite() && z0.is_finite(),
+            FxOp::Noise { amt, grain, .. } => amt.is_finite() && grain.is_finite() && *grain >= 1.0,
+            FxOp::UltraKey(uk) => {
+                fin(&uk.k)
+                    && fin(&[
+                        uk.kmag2,
+                        uk.highlight,
+                        uk.shadow,
+                        uk.tol,
+                        uk.pedestal,
+                        uk.gain,
+                        uk.choke,
+                        uk.contrast,
+                        uk.mid,
+                        uk.spill,
+                        uk.desat,
+                        uk.range,
+                        uk.sluma,
+                        uk.cc_s,
+                        uk.cc_h,
+                        uk.cc_l,
+                    ])
+                    && uk.kmag2 > 0.0
+                    && uk.tol > 0.0
+            }
             FxOp::AscCdl { slope, offset, power, sat } => fin(slope) && fin(offset) && fin(power) && sat.is_finite(),
             FxOp::ChannelMix { m } => m.iter().all(|r| fin(r)),
             FxOp::ColorReplace { sim, target, replace, replace_hsl, .. } => sim.is_finite() && fin(target) && fin(replace) && fin(replace_hsl),
@@ -1285,12 +1765,43 @@ impl FxOp {
                         crate::color_graph::DagInstr::CombineChannels { .. } => true,
                     })
             }
-            FxOp::Masked { inner, mask } => {
-                inner.gpu_ok()
-                    && mask.w > 0
-                    && mask.h > 0
-                    && mask.cov.len() == (mask.w as usize).saturating_mul(mask.h as usize)
-                    && mask.cov.iter().all(|v| v.is_finite())
+            FxOp::Masked { inner, mask } => inner.gpu_ok() && mask.w > 0 && mask.h > 0 && mask.is_valid_for(mask.w, mask.h) && mask.is_finite(),
+            FxOp::OpacityMask(mask) => mask.w > 0 && mask.h > 0 && mask.is_valid_for(mask.w, mask.h) && mask.is_finite(),
+            FxOp::AdjustMix { inner, opacity, mask } => {
+                opacity.is_finite()
+                    && inner.iter().all(FxOp::gpu_ok)
+                    && mask.as_ref().is_none_or(|m| m.w > 0 && m.h > 0 && m.is_valid_for(m.w, m.h) && m.is_finite())
+            }
+            FxOp::EcGlow { thr, intensity, ca, cb, loops, phase, mid, .. } => fin(&[*thr, *intensity, *loops, *phase, *mid]) && fin(ca) && fin(cb),
+            FxOp::EcTurbulentDisplace { amount, size, off_x, off_y, octaves, evo, cycle, .. } => {
+                fin(&[*amount, *size, *off_x, *off_y, *octaves, *evo, *cycle]) && *size >= 1.0
+            }
+            FxOp::VfxDag(dag) => {
+                dag.num_slots as usize <= crate::color_graph::MAX_DAG_SLOTS
+                    && dag.instrs.iter().all(|instr| match instr {
+                        crate::vfx_dag::VfxDagInstr::MaskWhite { cov, .. } => cov.w > 0 && cov.h > 0 && cov.is_valid_for(cov.w, cov.h) && cov.is_finite(),
+                        crate::vfx_dag::VfxDagInstr::Zero { .. } => true,
+                        crate::vfx_dag::VfxDagInstr::Effect { ops, settings, .. } => {
+                            settings.blend.is_finite()
+                                && ops.iter().all(FxOp::gpu_ok)
+                                && match &settings.mask {
+                                    Some(crate::vfx_dag::VfxDagMask::Coverage(cov)) => {
+                                        cov.w > 0 && cov.h > 0 && cov.is_valid_for(cov.w, cov.h) && cov.is_finite()
+                                    }
+                                    _ => true,
+                                }
+                        }
+                        crate::vfx_dag::VfxDagInstr::Merge { fg_xform, settings, .. } => {
+                            settings.blend.is_finite()
+                                && fg_xform.as_ref().is_none_or(FxOp::gpu_ok)
+                                && match &settings.mask {
+                                    Some(crate::vfx_dag::VfxDagMask::Coverage(cov)) => {
+                                        cov.w > 0 && cov.h > 0 && cov.is_valid_for(cov.w, cov.h) && cov.is_finite()
+                                    }
+                                    _ => true,
+                                }
+                        }
+                    })
             }
         }
     }
@@ -1418,6 +1929,45 @@ impl FxOp {
                     }
                 });
             }
+            FxOp::ColorKey { kycc, tol, soft } => {
+                let (kycc, tol, soft) = (*kycc, *tol, *soft);
+                let soft = soft.max(1e-6);
+                img.px.par_chunks_mut(4).for_each(|p| {
+                    if p[3] <= 0.0 {
+                        return;
+                    }
+                    let c = enc([p[0] / p[3], p[1] / p[3], p[2] / p[3]]);
+                    let ycc = filmcraft_color::rgb_to_ycbcr(c[0], c[1], c[2], filmcraft_color::Matrix::Bt709);
+                    let d = ((ycc[1] - kycc[1]).powi(2) + (ycc[2] - kycc[2]).powi(2)).sqrt() + (ycc[0] - kycc[0]).abs() * 0.15;
+                    let alpha = ((d - tol) / soft).clamp(0.0, 1.0);
+                    let a = p[3] * alpha;
+                    let lo = dec(c);
+                    p[0] = lo[0] * a;
+                    p[1] = lo[1] * a;
+                    p[2] = lo[2] * a;
+                    p[3] = a;
+                });
+            }
+            FxOp::LumaKey { th, cut, invert } => {
+                let (th, cut, invert) = (*th, *cut, *invert);
+                img.px.par_chunks_mut(4).for_each(|p| {
+                    if p[3] <= 0.0 {
+                        return;
+                    }
+                    let l = linear_to_srgb(luma709(p[0] / p[3], p[1] / p[3], p[2] / p[3]).max(0.0));
+                    let l = if invert { 1.0 - l } else { l };
+                    let a = if l <= cut {
+                        0.0
+                    } else if l >= th.max(cut + 1e-3) {
+                        1.0
+                    } else {
+                        (l - cut) / (th - cut).max(1e-3)
+                    };
+                    for v in p.iter_mut() {
+                        *v *= a;
+                    }
+                });
+            }
             FxOp::Gamma { g } => {
                 let g = *g;
                 img.map_rgb(|c, _, _| dec(enc(c).map(|v| v.max(0.0).powf(g))));
@@ -1532,6 +2082,250 @@ impl FxOp {
                         let o = src.get(x, y);
                         for k in 0..4 {
                             row[x * 4 + k] = p[k] + (o[k] - p[k]) * blend;
+                        }
+                    }
+                });
+            }
+            FxOp::CornerPin { inv, w, h } => {
+                let Some(m) = inv else { return };
+                let (wf, hf) = (*w, *h);
+                let src = img.clone();
+                let wi = img.w;
+                img.px.par_chunks_mut(wi * 4).enumerate().for_each(|(y, row)| {
+                    let fy = y as f32 + 0.5;
+                    for x in 0..wi {
+                        let fx = x as f32 + 0.5;
+                        let denom = m[6] * fx + m[7] * fy + m[8];
+                        let p = if denom.abs() >= 1e-12 {
+                            let u = (m[0] * fx + m[1] * fy + m[2]) / denom;
+                            let v = (m[3] * fx + m[4] * fy + m[5]) / denom;
+                            if u >= -1e-3 && v >= -1e-3 && u <= 1.0 + 1e-3 && v <= 1.0 + 1e-3 { src.sample_bilinear(u * wf, v * hf) } else { [0.0; 4] }
+                        } else {
+                            [0.0; 4]
+                        };
+                        row[x * 4..x * 4 + 4].copy_from_slice(&p);
+                    }
+                });
+            }
+            FxOp::Mosaic { bw, bh, nx, ny, soft } => {
+                let (bw, bh, nx, ny, soft) = (*bw, *bh, *nx as usize, *ny as usize, *soft);
+                let mut small = Image::new(nx, ny);
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let p = img.sample_bilinear_clamped((i as f32 + 0.5) * bw, (j as f32 + 0.5) * bh);
+                        let k = (j * nx + i) * 4;
+                        small.px[k..k + 4].copy_from_slice(&p);
+                    }
+                }
+                let wi = img.w;
+                img.px.par_chunks_mut(wi * 4).enumerate().for_each(|(y, row)| {
+                    for x in 0..wi {
+                        let (u, v) = ((x as f32 + 0.5) / bw, (y as f32 + 0.5) / bh);
+                        let (ti, tj) = ((x as f32 / bw) as usize, (y as f32 / bh) as usize);
+                        let sharp = small.get(ti.min(nx - 1), tj.min(ny - 1));
+                        let p = if soft > 0.0 {
+                            let sm = small.sample_bilinear_clamped(u, v);
+                            [0, 1, 2, 3].map(|k| sharp[k] + (sm[k] - sharp[k]) * soft)
+                        } else {
+                            sharp
+                        };
+                        row[x * 4..x * 4 + 4].copy_from_slice(&p);
+                    }
+                });
+            }
+            FxOp::Twirl { cx, cy, ang, rad } => {
+                let (cxp, cyp, ang, rad) = (*cx as f64, *cy as f64, *ang as f64, *rad as f64);
+                crate::effects::warp(img, |x, y| {
+                    let (dx, dy) = (x - cxp, y - cyp);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d >= rad {
+                        return (x, y);
+                    }
+                    let k = 1.0 - d / rad;
+                    let a = ang * k * k;
+                    let (s, co) = a.sin_cos();
+                    (cxp + dx * co - dy * s, cyp + dx * s + dy * co)
+                });
+            }
+            FxOp::WaveWarp { hgt, wid, ux, uy, phase } => {
+                let (hgt, wid, ux, uy, phase) = (*hgt as f64, *wid as f64, *ux as f64, *uy as f64, *phase as f64);
+                crate::effects::warp(img, |x, y| {
+                    let along = x * ux + y * uy;
+                    let off = hgt * (along / wid * std::f64::consts::TAU - phase).sin();
+                    (x - uy * off, y + ux * off)
+                });
+            }
+            FxOp::LensDistortion { k, cx, cy, norm } => {
+                let (k, cxp, cyp, norm) = (*k as f64, *cx as f64, *cy as f64, *norm as f64);
+                crate::effects::warp(img, |x, y| {
+                    let (dx, dy) = ((x - cxp) / norm, (y - cyp) / norm);
+                    let r2 = dx * dx + dy * dy;
+                    let s = 1.0 - k * r2;
+                    (cxp + dx * s * norm, cyp + dy * s * norm)
+                });
+            }
+            FxOp::Spherize { cx, cy, r } => {
+                let (cxp, cyp, r) = (*cx as f64, *cy as f64, *r as f64);
+                if r < 0.5 {
+                    return;
+                }
+                crate::effects::warp(img, |x, y| {
+                    let (dx, dy) = (x - cxp, y - cyp);
+                    let d = dx.hypot(dy);
+                    if d >= r || d < 1e-9 {
+                        return (x, y);
+                    }
+                    let n = d / r;
+                    let k = 1.0 - 0.5 * (1.0 - n * n).sqrt();
+                    (cxp + dx * k, cyp + dy * k)
+                });
+            }
+            FxOp::DropShadow { dx, dy, color, opacity, rx, ry, only } => {
+                let (dx, dy, lc, op, only) = (*dx as f64, *dy as f64, *color, *opacity, *only);
+                let mut sh = img.transformed(img.w, img.h, &Affine::translate(dx, dy));
+                sh.px.par_chunks_mut(4).for_each(|p| {
+                    let a = p[3] * op;
+                    p[0] = lc[0] * a;
+                    p[1] = lc[1] * a;
+                    p[2] = lc[2] * a;
+                    p[3] = a;
+                });
+                crate::effects::box_blur(&mut sh, rx, ry, false);
+                if !only {
+                    crate::blend::composite(&mut sh, img, 1.0, crate::blend::Blend::Normal);
+                }
+                *img = sh;
+            }
+            FxOp::Basic3d { n, u, v, focal, z0 } => {
+                let (n, u, v, focal, z0) = (*n, *u, *v, *focal as f64, *z0 as f64);
+                let (w, h) = (img.w as f64, img.h as f64);
+                let (n, u, v) = ([n[0] as f64, n[1] as f64, n[2] as f64], [u[0] as f64, u[1] as f64, u[2] as f64], [v[0] as f64, v[1] as f64, v[2] as f64]);
+                crate::effects::warp_opt(img, |x, y| {
+                    let (px, py) = (x - w / 2.0, y - h / 2.0);
+                    let dir = [px, py, focal];
+                    let denom = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
+                    if denom.abs() < 1e-9 {
+                        return None;
+                    }
+                    let tt = (n[2] * z0) / denom;
+                    if tt <= 0.0 {
+                        return None;
+                    }
+                    let hit = [dir[0] * tt, dir[1] * tt, dir[2] * tt - z0];
+                    let su = hit[0] * u[0] + hit[1] * u[1] + hit[2] * u[2];
+                    let sv = hit[0] * v[0] + hit[1] * v[1] + hit[2] * v[2];
+                    Some((su + w / 2.0, sv + h / 2.0))
+                });
+            }
+            FxOp::Noise { amt, colored, clip, grain, seed } => {
+                let (amt, colored, clip, grain, seed) = (*amt, *colored, *clip, *grain, *seed);
+                if amt <= 0.0 {
+                    return;
+                }
+                let hash3_u32 = |x: u32, y: u32, z: u32| -> f32 {
+                    let mut h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0xC2B2_AE3D) ^ z.wrapping_mul(0x1656_67B1);
+                    h ^= h >> 16;
+                    h = h.wrapping_mul(0x85EB_CA6B);
+                    h ^= h >> 13;
+                    h = h.wrapping_mul(0xC2B2_AE35);
+                    h ^= h >> 16;
+                    (h >> 8) as f32 / 16_777_216.0
+                };
+                let w = img.w;
+                img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                    for x in 0..w {
+                        let p = &mut row[x * 4..x * 4 + 4];
+                        let a = p[3];
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let (gx, gy) = (((x as f32 + 0.5) / grain) as u32, ((y as f32 + 0.5) / grain) as u32);
+                        let n0 = hash3_u32(gx, gy, seed) - 0.5;
+                        let ns = if colored {
+                            [n0, hash3_u32(gx, gy, seed.wrapping_add(7777)) - 0.5, hash3_u32(gx, gy, seed.wrapping_add(99_991)) - 0.5]
+                        } else {
+                            [n0; 3]
+                        };
+                        let c = enc([p[0] / a, p[1] / a, p[2] / a]);
+                        let mut o = [c[0] + ns[0] * amt, c[1] + ns[1] * amt, c[2] + ns[2] * amt];
+                        if clip {
+                            o = o.map(|v| v.clamp(0.0, 1.0));
+                        }
+                        let o = dec(o);
+                        p[0] = o[0] * a;
+                        p[1] = o[1] * a;
+                        p[2] = o[2] * a;
+                    }
+                });
+            }
+            FxOp::UltraKey(uk) => {
+                let n = img.w * img.h;
+                let mut alpha = vec![1.0f32; n];
+                let kmag = uk.kmag2.sqrt();
+                alpha.par_iter_mut().zip(img.px.par_chunks(4)).for_each(|(a, p)| {
+                    if p[3] <= 1e-6 {
+                        *a = 0.0;
+                        return;
+                    }
+                    let v = enc(Image::unpremul([p[0], p[1], p[2], p[3]]));
+                    let y = filmcraft_color::rgb_to_ycbcr(v[0], v[1], v[2], filmcraft_color::Matrix::Bt709);
+                    let proj = (y[1] * uk.k[1] + y[2] * uk.k[2]) / uk.kmag2;
+                    let perp = ((y[1] - proj * uk.k[1]).powi(2) + (y[2] - proj * uk.k[2]).powi(2)).sqrt() / kmag;
+                    let keyness = proj.clamp(0.0, 1.5) * (1.0 - crate::vfx::smoothstep(0.0, uk.tol, perp));
+                    let mut m = (1.0 - keyness * uk.gain).clamp(0.0, 1.0);
+                    m += (y[0] - uk.k[0]).max(0.0) * uk.highlight * 2.0 * keyness.min(1.0);
+                    m += (uk.k[0] - y[0]).max(0.0) * uk.shadow * 2.0 * keyness.min(1.0);
+                    *a = ((m.clamp(0.0, 1.0) - uk.pedestal) / (1.0 - uk.pedestal)).clamp(0.0, 1.0);
+                });
+                if !uk.choke_rx.is_empty() || !uk.choke_ry.is_empty() {
+                    let mut im = Image { w: img.w, h: img.h, px: alpha.iter().flat_map(|&v| [v, 0.0, 0.0, 0.0]).collect() };
+                    crate::effects::box_blur(&mut im, &uk.choke_rx, &uk.choke_ry, false);
+                    let c = uk.choke * 0.5;
+                    alpha.par_iter_mut().zip(im.px.par_chunks(4)).for_each(|(a, bp)| *a = a.min(((bp[0] - c) / (1.0 - c)).clamp(0.0, 1.0)));
+                }
+                if !uk.soften_rx.is_empty() || !uk.soften_ry.is_empty() {
+                    let mut im = Image { w: img.w, h: img.h, px: alpha.iter().flat_map(|&v| [v, 0.0, 0.0, 0.0]).collect() };
+                    crate::effects::box_blur(&mut im, &uk.soften_rx, &uk.soften_ry, false);
+                    alpha.par_iter_mut().zip(im.px.par_chunks(4)).for_each(|(a, bp)| *a = bp[0]);
+                }
+                if uk.contrast > 0.0 {
+                    let g = 1.0 + uk.contrast * 4.0;
+                    let mid = uk.mid;
+                    alpha.par_iter_mut().for_each(|a| *a = ((*a - mid) * g + mid).clamp(0.0, 1.0));
+                }
+                let dom = uk.dom as usize;
+                img.px.par_chunks_mut(4).zip(alpha.par_iter()).for_each(|(p, &a)| {
+                    let src_a = p[3];
+                    let mut v = enc(Image::unpremul([p[0], p[1], p[2], p[3]]));
+                    let (o1, o2) = (v[(dom + 1) % 3], v[(dom + 2) % 3]);
+                    let limit = o1.max(o2) * (1.0 - uk.range) + (o1 + o2) * 0.5 * uk.range;
+                    let excess = (v[dom] - limit).max(0.0);
+                    if excess > 0.0 && uk.spill > 0.0 {
+                        let l0 = crate::vfx::luma(v);
+                        v[dom] -= excess * uk.spill;
+                        let l1 = crate::vfx::luma(v);
+                        let lm = crate::vfx::luma(v);
+                        v = v.map(|q| lm + (q - lm) * (1.0 - uk.desat * (excess * 4.0).min(1.0)));
+                        let comp = (l0 - l1) * uk.sluma;
+                        v = v.map(|q| q + comp);
+                    }
+                    if uk.cc {
+                        let mut h = rgb_to_hsl(v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0));
+                        h[0] = (h[0] + uk.cc_h).rem_euclid(1.0);
+                        h[1] = (h[1] * uk.cc_s).clamp(0.0, 1.0);
+                        h[2] = (h[2] * uk.cc_l).clamp(0.0, 1.0);
+                        v = hsl_to_rgb(h[0], h[1], h[2]);
+                    }
+                    let l = dec(v);
+                    match uk.output {
+                        1 => {
+                            let g = filmcraft_color::srgb_to_linear(a);
+                            p.copy_from_slice(&[g * src_a, g * src_a, g * src_a, src_a]);
+                        }
+                        2 => p.copy_from_slice(&[l[0] * src_a, l[1] * src_a, l[2] * src_a, src_a]),
+                        _ => {
+                            let na = a * src_a;
+                            p.copy_from_slice(&[l[0] * na, l[1] * na, l[2] * na, na]);
                         }
                     }
                 });
@@ -1701,7 +2495,8 @@ impl FxOp {
                 let (key_gain, show_mask) = (*key_gain, *show_mask);
                 let is_node_key = hsl.as_ref().is_some_and(|h| h.key_scope == 0);
                 let is_legacy_sec = hsl.as_ref().is_some_and(|h| h.key_scope == 1);
-                let window_cov = node_mask.as_ref().filter(|m| m.cov.len() == img.w.saturating_mul(img.h)).map(|m| m.cov.as_slice());
+                let window_cov_buf = node_mask.as_ref().filter(|m| m.is_valid_for(img.w as u32, img.h as u32)).map(MaskCoverage::resolve_cov);
+                let window_cov = window_cov_buf.as_deref();
                 let node_highlight = if !is_legacy_sec && (is_node_key || window_cov.is_some()) { show_mask } else { 0 };
                 let need_outer_blend = is_node_key || window_cov.is_some() || key_gain < 0.9999 || node_highlight > 0;
                 let orig_img = need_outer_blend.then(|| img.clone());
@@ -1899,12 +2694,40 @@ impl FxOp {
                 crate::color_graph::apply_color_dag_cpu(dag, img);
             }
             FxOp::Masked { inner, mask } => {
-                if mask.cov.len() == img.w.saturating_mul(img.h) {
+                if mask.is_valid_for(img.w as u32, img.h as u32) {
                     let orig = img.clone();
                     inner.apply(img);
-                    crate::mask::mix(img, &orig, &mask.cov);
+                    let cov = mask.resolve_cov();
+                    crate::mask::mix(img, &orig, &cov);
                 }
             }
+            FxOp::OpacityMask(mask) => {
+                if mask.is_valid_for(img.w as u32, img.h as u32) {
+                    let cov = mask.resolve_cov();
+                    crate::mask::scale_by(img, &cov);
+                }
+            }
+            FxOp::AdjustMix { inner, opacity, mask } => {
+                let orig = img.clone();
+                for op in inner {
+                    op.apply(img);
+                }
+                let op = opacity.clamp(0.0, 1.0);
+                if let Some(m) = mask.as_ref().filter(|m| m.is_valid_for(img.w as u32, img.h as u32)) {
+                    let cov: Vec<f32> = m.resolve_cov().iter().map(|&c| (c * op).clamp(0.0, 1.0)).collect();
+                    crate::mask::mix(img, &orig, &cov);
+                } else {
+                    let cov = vec![op; img.w.saturating_mul(img.h)];
+                    crate::mask::mix(img, &orig, &cov);
+                }
+            }
+            FxOp::EcGlow { thr, intensity, alpha_based, use_colors, ca, cb, looping, loops, phase, mid, mode, rx, ry } => {
+                apply_ec_glow(img, *thr, *intensity, *alpha_based, *use_colors, *ca, *cb, *looping, *loops, *phase, *mid, *mode, rx, ry);
+            }
+            FxOp::EcTurbulentDisplace { kind, amount, size, off_x, off_y, octaves, evo, cycle, seed, pin, locked } => {
+                apply_ec_turbulent_displace(img, *kind, *amount, *size, *off_x, *off_y, *octaves, *evo, *cycle, *seed, *pin, *locked);
+            }
+            FxOp::VfxDag(dag) => crate::vfx_dag::apply_vfx_dag(dag, img),
         }
     }
 }
@@ -1924,6 +2747,149 @@ pub fn lumetri_vignette_aspect(aspect: f32, vround: f32) -> f32 {
 #[inline]
 pub(crate) fn linear_to_enc_pub(v: f32) -> f32 {
     linear_to_enc(v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ec_turbulent_displace(
+    img: &mut Image,
+    kind: u32,
+    amount: f32,
+    size: f32,
+    off_x: f32,
+    off_y: f32,
+    octaves: f32,
+    evo: f32,
+    cycle: f32,
+    seed: u32,
+    pin: u32,
+    locked: bool,
+) {
+    if amount.abs() < 1e-9 || img.w == 0 || img.h == 0 {
+        return;
+    }
+    let lattice = |ix: i32, iy: i32, iz: i32, s: u32| -> f32 {
+        let mut h =
+            (ix as u32).wrapping_mul(0x27d4_eb2d) ^ (iy as u32).wrapping_mul(0x1656_67b1) ^ (iz as u32).wrapping_mul(0x9e37_79b9) ^ s.wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2c1b_3c6d);
+        h ^= h >> 12;
+        h = h.wrapping_mul(0x297a_2d39);
+        h ^= h >> 15;
+        (h & 0xffff) as f32 / 65535.0
+    };
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let noise_lin_z = |x: f32, y: f32, z: f32, s: u32| -> f32 {
+        let (x0, y0, z0) = (x.floor(), y.floor(), z.floor());
+        let (fx, fy, fz) = (fade(x - x0), fade(y - y0), z - z0);
+        let (ix, iy, iz) = (x0 as i32, y0 as i32, z0 as i32);
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let c = |dx: i32, dy: i32, dz: i32| lattice(ix + dx, iy + dy, iz + dz, s);
+        let a = lerp(lerp(c(0, 0, 0), c(1, 0, 0), fx), lerp(c(0, 1, 0), c(1, 1, 0), fx), fy);
+        let b = lerp(lerp(c(0, 0, 1), c(1, 0, 1), fx), lerp(c(0, 1, 1), c(1, 1, 1), fx), fy);
+        lerp(a, b, fz)
+    };
+    let falloff = if (3..=5).contains(&kind) { 0.3f32 } else { 0.5f32 };
+    let n_oct = octaves.ceil().max(1.0) as usize;
+    let frac = octaves - octaves.floor();
+    let fbm = |u: f32, v: f32, z: f32, s: u32| -> f32 {
+        let (mut sum, mut norm, mut amp, mut freq) = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
+        for o in 0..n_oct {
+            let w = if o + 1 == n_oct && frac > 0.0 { frac } else { 1.0 };
+            sum += noise_lin_z(u * freq, v * freq, z + o as f32 * 5.17, s.wrapping_add(o as u32 * 101)) * amp * w;
+            norm += amp * w;
+            amp *= falloff;
+            freq *= 2.0;
+        }
+        sum / norm.max(1e-6)
+    };
+    let sample_n = |u: f32, v: f32, s_off: u32| -> f32 {
+        let s = seed.wrapping_add(s_off);
+        if cycle >= 1.0 {
+            let z = evo.rem_euclid(cycle);
+            let t = z / cycle;
+            (fbm(u, v, z, s) * (1.0 - t) + fbm(u, v, z - cycle, s) * t) - 0.5
+        } else {
+            fbm(u, v, evo, s) - 0.5
+        }
+    };
+    let src = img.clone();
+    let (lw, lh) = (img.w as f32, img.h as f32);
+    let edge = (lw.min(lh) * if locked { 0.25 } else { 0.1 }).max(1.0);
+    for y in 0..img.h {
+        let py = y as f32 + 0.5;
+        for x in 0..img.w {
+            let px = x as f32 + 0.5;
+            let (u, v) = ((px - off_x) / size, (py - off_y) / size);
+            let (dx, dy) = match kind {
+                1 | 2 | 4 | 5 => {
+                    let e = 0.05f32;
+                    let gx = (sample_n(u + e, v, 0) - sample_n(u - e, v, 0)) / (2.0 * e);
+                    let gy = (sample_n(u, v + e, 0) - sample_n(u, v - e, 0)) / (2.0 * e);
+                    let k = amount * 0.25;
+                    if kind == 1 || kind == 4 { (gx * k, gy * k) } else { (-gy * k, gx * k) }
+                }
+                6 => (0.0, sample_n(u, v, 17) * amount),
+                7 => (sample_n(u, v, 0) * amount, 0.0),
+                8 => {
+                    let a = sample_n(u, v, 0) * amount;
+                    (a, a)
+                }
+                _ => (sample_n(u, v, 0) * amount, sample_n(u, v, 17) * amount),
+            };
+            let l = ((px - 0.5) / edge).clamp(0.0, 1.0);
+            let r = ((lw - 0.5 - px) / edge).clamp(0.0, 1.0);
+            let t = ((py - 0.5) / edge).clamp(0.0, 1.0);
+            let bt = ((lh - 0.5 - py) / edge).clamp(0.0, 1.0);
+            let k = match pin {
+                1 => l.min(r).min(t).min(bt),
+                2 => t.min(bt),
+                3 => l.min(r),
+                4 => l,
+                5 => t,
+                6 => r,
+                7 => bt,
+                _ => 1.0,
+            };
+            let (mut sx, mut sy) = (px + dx * k, py + dy * k);
+            if locked {
+                sx = sx.clamp(0.5, lw - 0.5);
+                sy = sy.clamp(0.5, lh - 0.5);
+            }
+            let out = sample_bilinear_zero(&src, sx, sy);
+            let idx = (y * img.w + x) * 4;
+            img.px[idx..idx + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+fn sample_bilinear_zero(img: &Image, x: f32, y: f32) -> [f32; 4] {
+    let fx = x - 0.5;
+    let fy = y - 0.5;
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let ix = x0 as i32;
+    let iy = y0 as i32;
+    let ld = |px: i32, py: i32| -> [f32; 4] {
+        if px < 0 || py < 0 || px >= img.w as i32 || py >= img.h as i32 {
+            [0.0; 4]
+        } else {
+            let idx = (py as usize * img.w + px as usize) * 4;
+            [img.px[idx], img.px[idx + 1], img.px[idx + 2], img.px[idx + 3]]
+        }
+    };
+    let a = ld(ix, iy);
+    let b = ld(ix + 1, iy);
+    let c = ld(ix, iy + 1);
+    let d = ld(ix + 1, iy + 1);
+    let mut out = [0.0f32; 4];
+    for ch in 0..4 {
+        let top = a[ch] + (b[ch] - a[ch]) * tx;
+        let bot = c[ch] + (d[ch] - c[ch]) * tx;
+        out[ch] = top + (bot - top) * ty;
+    }
+    out
 }
 #[inline]
 pub(crate) fn enc_to_linear_pub(v: f32) -> f32 {
@@ -1984,6 +2950,81 @@ pub(crate) fn limit(v: [f32; 3], max: f32, comp: f32, axis: u32) -> [f32; 3] {
         cr *= s;
     }
     to_rgb(y, cb, cr).map(|q| q.clamp(0.0, max))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ec_glow(
+    img: &mut Image,
+    thr: f32,
+    intensity: f32,
+    alpha_based: bool,
+    use_colors: bool,
+    ca: [f32; 3],
+    cb: [f32; 3],
+    looping: u32,
+    loops: f32,
+    phase: f32,
+    mid: f32,
+    mode: u32,
+    rx: &[u32],
+    ry: &[u32],
+) {
+    let orig = img.clone();
+    let ab_t = |l: f32| -> f32 {
+        let raw = (l * loops + phase).rem_euclid(1.0);
+        let u = match looping {
+            1 => raw,
+            2 => {
+                if raw < 0.5 {
+                    raw * 2.0
+                } else {
+                    (1.0 - raw) * 2.0
+                }
+            }
+            3 => {
+                if raw < 0.5 {
+                    1.0 - raw * 2.0
+                } else {
+                    (raw - 0.5) * 2.0
+                }
+            }
+            _ => 1.0 - raw,
+        };
+        let m = mid.clamp(0.01, 0.99);
+        if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
+    };
+    for p in img.px.as_chunks_mut::<4>().0.iter_mut() {
+        let a = p[3];
+        if a <= 1e-6 {
+            *p = [0.0; 4];
+            continue;
+        }
+        let l = if alpha_based { a } else { 0.2126 * (p[0] / a) + 0.7152 * (p[1] / a) + 0.0722 * (p[2] / a) };
+        let k = ((l - thr) / (1.0 - thr).max(1e-3)).clamp(0.0, 1.0);
+        let ga = if alpha_based { k * a } else { a };
+        if use_colors {
+            let t = ab_t(l);
+            let c = [ca[0] + (cb[0] - ca[0]) * t, ca[1] + (cb[1] - ca[1]) * t, ca[2] + (cb[2] - ca[2]) * t];
+            *p = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+        } else if alpha_based {
+            *p = [p[0] * k, p[1] * k, p[2] * k, ga];
+        } else {
+            let d = (1.0 - thr).max(1e-3);
+            *p = [((p[0] / a - thr) / d).clamp(0.0, 1.0) * a, ((p[1] / a - thr) / d).clamp(0.0, 1.0) * a, ((p[2] / a - thr) / d).clamp(0.0, 1.0) * a, ga];
+        }
+    }
+    FxOp::Gaussian { rx: rx.to_vec(), ry: ry.to_vec(), repeat: false }.apply(img);
+    for (o, g) in orig.px.as_chunks::<4>().0.iter().zip(img.px.as_chunks_mut::<4>().0.iter_mut()) {
+        let gs = [g[0] * intensity, g[1] * intensity, g[2] * intensity, if alpha_based { g[3] * intensity } else { g[3] }];
+        match mode {
+            1 => {
+                let k = (1.0 - o[3]).max(0.0);
+                *g = [o[0] + gs[0] * k, o[1] + gs[1] * k, o[2] + gs[2] * k, (o[3] + gs[3] * k).clamp(0.0, 1.0)];
+            }
+            2 => *g = [gs[0], gs[1], gs[2], gs[3].clamp(0.0, 1.0)],
+            _ => *g = [o[0] + gs[0], o[1] + gs[1], o[2] + gs[2], (o[3] + gs[3] * (1.0 - o[3])).clamp(0.0, 1.0)],
+        }
+    }
 }
 
 /// The body of `Image::transformed` (no mip path) for a precomputed inverse and rectangle.

@@ -26,6 +26,7 @@ struct MaskInfo {
 @group(0) @binding(4) var<storage, read> effected: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> out_px: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> out_cov: array<f32>;
+@group(1) @binding(0) var out_tex: texture_storage_2d<rgba32float, write>;
 
 fn falloff(s: f32, feather: f32, balance: f32) -> f32 {
     let w = max(feather, 1.0);
@@ -121,4 +122,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let o = original[k];
         out_px[k] = o + (effected[k] - o) * acc;
     }
+}
+
+@compute @workgroup_size(8, 8)
+fn main_tex(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params.width || id.y >= params.height) {
+        return;
+    }
+    let p = vec2<f32>(f32(id.x) + 0.5, f32(id.y) + 0.5);
+    var acc = mode_start(masks[0].mode);
+    for (var i = 0u; i < params.count; i = i + 1u) {
+        let m = masks[i];
+        acc = clamp(combine(m.mode, acc, mask_value(m, p)), 0.0, 1.0);
+    }
+    textureStore(out_tex, vec2<i32>(id.xy), vec4<f32>(acc, acc, acc, 1.0));
 }

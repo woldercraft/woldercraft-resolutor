@@ -9,6 +9,12 @@ use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientStop {
+    pub pos: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ParamValue {
     Float(f64),
     /// A point. A coordinate may be NaN: point parameters use NaN for "auto" (the frame or source
@@ -22,6 +28,8 @@ pub enum ParamValue {
     Text(String),
     /// Curve control points (x, y) in 0..1, sorted by x (Color Grading curves).
     Curve(Vec<[f32; 2]>),
+    /// Colour/opacity gradient stops sorted by `pos` in 0..1.
+    Gradient(Vec<GradientStop>),
     /// A mask path (Bézier vertices in clip pixels); interpolates vertex-wise.
     Path(crate::mask::MaskPath),
 }
@@ -69,6 +77,12 @@ impl ParamValue {
             _ => None,
         }
     }
+    pub fn as_gradient(&self) -> Option<&[GradientStop]> {
+        match self {
+            ParamValue::Gradient(g) => Some(g),
+            _ => None,
+        }
+    }
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             ParamValue::Bool(b) => Some(*b),
@@ -77,7 +91,7 @@ impl ParamValue {
     }
     /// Whether values of this kind can be interpolated (others hold).
     pub fn interpolates(&self) -> bool {
-        matches!(self, ParamValue::Float(_) | ParamValue::Vec2(_) | ParamValue::Color(_) | ParamValue::Path(_))
+        matches!(self, ParamValue::Float(_) | ParamValue::Vec2(_) | ParamValue::Color(_) | ParamValue::Gradient(_) | ParamValue::Path(_))
     }
     pub fn as_path(&self) -> Option<&crate::mask::MaskPath> {
         match self {
@@ -90,6 +104,9 @@ impl ParamValue {
             ParamValue::Float(v) => vec![*v],
             ParamValue::Vec2(v) => vec![v.x, v.y],
             ParamValue::Color(c) => c.iter().map(|&x| x as f64).collect(),
+            ParamValue::Gradient(stops) => {
+                stops.iter().flat_map(|s| [s.pos as f64, s.color[0] as f64, s.color[1] as f64, s.color[2] as f64, s.color[3] as f64]).collect()
+            }
             ParamValue::Path(p) => p.components(),
             _ => vec![],
         }
@@ -99,6 +116,22 @@ impl ParamValue {
             ParamValue::Float(_) => ParamValue::Float(c[0]),
             ParamValue::Vec2(_) => ParamValue::Vec2(Vec2::new(c[0], c[1])),
             ParamValue::Color(_) => ParamValue::Color([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]),
+            ParamValue::Gradient(stops) => {
+                if c.len() == stops.len() * 5 {
+                    let out = c
+                        .as_chunks::<5>()
+                        .0
+                        .iter()
+                        .map(|s| GradientStop {
+                            pos: (s[0] as f32).clamp(0.0, 1.0),
+                            color: [s[1] as f32, s[2] as f32, s[3] as f32, (s[4] as f32).clamp(0.0, 1.0)],
+                        })
+                        .collect();
+                    ParamValue::Gradient(out)
+                } else {
+                    template.clone()
+                }
+            }
             ParamValue::Path(p) => ParamValue::Path(p.with_components(c)),
             other => other.clone(),
         }
@@ -152,6 +185,11 @@ pub struct Keyframe {
     pub out_influence: f64,
     #[serde(default = "default_influence")]
     pub in_influence: f64,
+    /// Optional 2D spatial Bézier tangent offsets (sequence pixels relative to this keyframe's `Vec2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_in: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_out: Option<[f64; 2]>,
 }
 
 fn default_influence() -> f64 {
@@ -160,8 +198,30 @@ fn default_influence() -> f64 {
 
 impl Keyframe {
     pub fn new(time: Tick, value: ParamValue) -> Self {
-        Self { time, value, interp: Interpolation::Linear, out_influence: default_influence(), in_influence: default_influence() }
+        Self {
+            time,
+            value,
+            interp: Interpolation::Linear,
+            out_influence: default_influence(),
+            in_influence: default_influence(),
+            spatial_in: None,
+            spatial_out: None,
+        }
     }
+}
+
+/// Evaluate a 2D cubic Bézier segment from `p0` to `p3` with control points `h1`, `h2` at `t` in `0..=1`.
+#[inline]
+pub fn cubic_bezier_2d(p0: [f64; 2], h1: [f64; 2], h2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
+    let t = t.clamp(0.0, 1.0);
+    let omt = 1.0 - t;
+    let omt2 = omt * omt;
+    let t2 = t * t;
+    let b0 = omt2 * omt;
+    let b1 = 3.0 * omt2 * t;
+    let b2 = 3.0 * omt * t2;
+    let b3 = t2 * t;
+    [b0 * p0[0] + b1 * h1[0] + b2 * h2[0] + b3 * p3[0], b0 * p0[1] + b1 * h1[1] + b2 * h2[1] + b3 * p3[1]]
 }
 
 /// A (possibly animated) parameter.
@@ -271,6 +331,16 @@ impl Param {
         let span = (b.time - a.time).0 as f64;
         let u = (t - a.time).0 as f64 / span;
         let e = ease(a, b, u);
+        if let (ParamValue::Vec2(pa), ParamValue::Vec2(pb)) = (&a.value, &b.value)
+            && (a.spatial_out.is_some() || b.spatial_in.is_some())
+        {
+            let p0 = [pa.x, pa.y];
+            let p3 = [pb.x, pb.y];
+            let h1 = a.spatial_out.map_or(p0, |d| [p0[0] + d[0], p0[1] + d[1]]);
+            let h2 = b.spatial_in.map_or(p3, |d| [p3[0] + d[0], p3[1] + d[1]]);
+            let pt = cubic_bezier_2d(p0, h1, h2, p3, e);
+            return ParamValue::Vec2(Vec2::new(pt[0], pt[1]));
+        }
         let ca = a.value.components();
         let cb = b.value.components();
         if ca.len() != cb.len() {
@@ -470,5 +540,39 @@ mod tests {
         p.toggle_animation(Tick(5));
         assert!(!p.is_animated());
         assert_eq!(p.value, ParamValue::Float(2.0));
+    }
+
+    #[test]
+    fn gradient_interpolates_and_handles_mismatched_stops_safely() {
+        let mut p = Param::new(ParamValue::Gradient(vec![
+            GradientStop { pos: 0.0, color: [0.0, 0.0, 0.0, 1.0] },
+            GradientStop { pos: 1.0, color: [1.0, 0.0, 0.0, 1.0] },
+        ]));
+        p.toggle_animation(Tick(0));
+        p.set_at(
+            Tick(100),
+            ParamValue::Gradient(vec![GradientStop { pos: 0.0, color: [0.0, 1.0, 0.0, 1.0] }, GradientStop { pos: 1.0, color: [1.0, 1.0, 0.0, 0.0] }]),
+        );
+        let mid = p.value_at(Tick(50));
+        let stops = mid.as_gradient().expect("gradient");
+        assert_eq!(stops.len(), 2);
+        assert!((stops[0].color[1] - 0.5).abs() < 1e-4);
+        assert!((stops[1].color[3] - 0.5).abs() < 1e-4);
+
+        // Mismatched stop counts fall back cleanly without panicking.
+        p.set_at(Tick(200), ParamValue::Gradient(vec![GradientStop { pos: 0.5, color: [1.0; 4] }]));
+        assert!(p.value_at(Tick(150)).as_gradient().is_some());
+    }
+
+    #[test]
+    fn spatial_bezier_curves_vec2_position() {
+        let mut p = Param::new(ParamValue::Vec2(Vec2::new(0.0, 0.0)));
+        p.toggle_animation(Tick(0));
+        p.set_at(Tick(1000), ParamValue::Vec2(Vec2::new(100.0, 0.0)));
+        p.keyframes[0].spatial_out = Some([0.0, 100.0]);
+        p.keyframes[1].spatial_in = Some([0.0, 100.0]);
+        let mid = p.vec2_at(Tick(500));
+        assert!((mid.x - 50.0).abs() < 1e-6, "symmetric x midpoint: {}", mid.x);
+        assert!(mid.y > 70.0, "spatial Bezier handle pulls y upward: {}", mid.y);
     }
 }

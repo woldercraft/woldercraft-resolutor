@@ -359,6 +359,29 @@ impl OutputTransform {
     pub fn is_identity(&self) -> bool {
         self.identity_matrix && self.tone.is_none()
     }
+    /// Pack the display transform parameters for GPU shaders (`[tone, compress, matrix, 0, m0..m2+luma]`).
+    pub fn gpu_uniform(&self) -> [f32; 16] {
+        let l = self.compress.unwrap_or([0.0; 3]);
+        let m = self.matrix;
+        [
+            if self.tone.is_some() { 1.0 } else { 0.0 },
+            if self.compress.is_some() { 1.0 } else { 0.0 },
+            if !self.identity_matrix { 1.0 } else { 0.0 },
+            0.0,
+            m[0][0],
+            m[0][1],
+            m[0][2],
+            l[0],
+            m[1][0],
+            m[1][1],
+            m[1][2],
+            l[1],
+            m[2][0],
+            m[2][1],
+            m[2][2],
+            l[2],
+        ]
+    }
     /// Working linear → target linear (SDR: 1.0 = white; HDR: working units).
     #[inline]
     pub fn apply(&self, mut c: [f32; 3]) -> [f32; 3] {

@@ -37,14 +37,25 @@ pub fn to_ec_image(img: &Image) -> EcImage {
 /// Convert a FilmCraft linear-light premultiplied `Image` to an EffectCraft `EcImage` using the
 /// transfer curve of `working`.
 pub fn to_ec_image_in(img: &Image, working: WorkingSpace) -> EcImage {
-    let tf = working_transfer(working);
     let (w, h) = (img.w as u32, img.h as u32);
-    let n = img.w.saturating_mul(img.h);
-    if img.px.len() < n.saturating_mul(4) || w == 0 || h == 0 {
+    if w == 0 || h == 0 || img.px.len() < img.w.saturating_mul(img.h).saturating_mul(4) {
         return EcImage::default();
     }
-    let mut data = vec![[0.0f32; 4]; n];
-    data.par_chunks_mut(img.w).enumerate().for_each(|(y, row)| {
+    let mut data = Vec::new();
+    to_ec_image_into(img, working, &mut data);
+    EcImage { width: w, height: h, data }
+}
+
+/// Convert `img` into `dst_data` in place, reusing its allocation when possible.
+pub fn to_ec_image_into(img: &Image, working: WorkingSpace, dst_data: &mut Vec<[f32; 4]>) {
+    let tf = working_transfer(working);
+    let n = img.w.saturating_mul(img.h);
+    if img.px.len() < n.saturating_mul(4) || img.w == 0 || img.h == 0 {
+        dst_data.clear();
+        return;
+    }
+    dst_data.resize(n, [0.0f32; 4]);
+    dst_data.par_chunks_mut(img.w).enumerate().for_each(|(y, row)| {
         let src_row = &img.px[y * img.w * 4..(y + 1) * img.w * 4];
         for (x, dst) in row.iter_mut().enumerate() {
             let p = &src_row[x * 4..x * 4 + 4];
@@ -59,12 +70,58 @@ pub fn to_ec_image_in(img: &Image, working: WorkingSpace) -> EcImage {
             }
         }
     });
-    EcImage { width: w, height: h, data }
 }
 
 /// Write an EffectCraft `Buf` back into a FilmCraft `Image` (cropping/aligning by `buf.offset`).
 pub fn from_ec_buf(img: &mut Image, buf: &Buf) {
     from_ec_buf_in(img, buf, WorkingSpace::Rec709);
+}
+
+/// Write an EffectCraft `Buf` back into a FilmCraft `Image` using the transfer curve of `working`,
+/// expanding `img` to `buf.img`'s dimensions when `buf` grew beyond the original layer rect and
+/// returning `buf.offset` (layer-space origin of pixel `(0, 0)` of the expanded image).
+pub fn from_ec_buf_expanded(img: &mut Image, buf: &Buf, working: WorkingSpace) -> [f64; 2] {
+    let bw = (buf.img.width as usize).min(16_384);
+    let bh = (buf.img.height as usize).min(16_384);
+    let ox = if buf.offset[0].is_finite() { buf.offset[0] } else { 0.0 };
+    let oy = if buf.offset[1].is_finite() { buf.offset[1] } else { 0.0 };
+    if bw == img.w && bh == img.h && ox.abs() <= 1e-6 && oy.abs() <= 1e-6 {
+        from_ec_buf_in(img, buf, working);
+        return [0.0, 0.0];
+    }
+    if bw == 0 || bh == 0 || buf.img.data.len() < bw.saturating_mul(bh) {
+        return [0.0, 0.0];
+    }
+    let tf = working_transfer(working);
+    let mut out = Image::new(bw, bh);
+    let src_stride = buf.img.width as usize;
+    out.px.par_chunks_mut(bw * 4).enumerate().for_each(|(y, row)| {
+        let src_row = &buf.img.data[y * src_stride..y * src_stride + bw];
+        for (x, src) in src_row.iter().enumerate() {
+            let dst = &mut row[x * 4..x * 4 + 4];
+            let a = if src[3].is_finite() { src[3].max(0.0) } else { 0.0 };
+            if (a - 1.0).abs() <= 1e-6 {
+                let r = to_linear(src[0].max(0.0), tf);
+                let g = to_linear(src[1].max(0.0), tf);
+                let b = to_linear(src[2].max(0.0), tf);
+                dst[0] = if r.is_finite() { r } else { 0.0 };
+                dst[1] = if g.is_finite() { g } else { 0.0 };
+                dst[2] = if b.is_finite() { b } else { 0.0 };
+                dst[3] = 1.0;
+            } else if a > 1e-7 {
+                let inv_a = 1.0 / a;
+                let r = to_linear((src[0] * inv_a).max(0.0), tf) * a;
+                let g = to_linear((src[1] * inv_a).max(0.0), tf) * a;
+                let b = to_linear((src[2] * inv_a).max(0.0), tf) * a;
+                dst[0] = if r.is_finite() { r } else { 0.0 };
+                dst[1] = if g.is_finite() { g } else { 0.0 };
+                dst[2] = if b.is_finite() { b } else { 0.0 };
+                dst[3] = a;
+            }
+        }
+    });
+    *img = out;
+    [ox, oy]
 }
 
 /// Write an EffectCraft `Buf` back into a FilmCraft `Image` using the transfer curve of `working`.
@@ -195,6 +252,14 @@ impl EffectHost for BridgeHost<'_> {
         Some(Buf { img: to_ec_image_in(&frame_img, self.cx.working), offset: [0.0, 0.0], scale: self.scale })
     }
 
+    fn aux(&self) -> Option<std::sync::Arc<filmcraft_effects::AuxChannels>> {
+        self.cx.env?.aux_channels()
+    }
+
+    fn comp_scene(&self) -> Option<filmcraft_effects::CompScene> {
+        self.cx.env?.comp_scene()
+    }
+
     fn params_at(&self, layer_time: f64) -> Option<Params> {
         let t = self.tick_at_layer_time(layer_time)?;
         Some(build_params_at(self.spec, self.inst, t, self.layer_size))
@@ -235,6 +300,11 @@ fn eval_param(ps: &ParamSpec, e: &EffectInstance, t: Tick, layer_size: [f64; 2])
                 (ParamUi::Layer, ParamValue::Choice(c)) => Value::Layer(if c == 0 { None } else { Some(u64::from(c)) }),
                 (ParamUi::Mask, ParamValue::Choice(c)) => Value::Scalar(f64::from(c)),
                 (ParamUi::Text | ParamUi::File { .. }, ParamValue::Text(s)) => Value::Str(s),
+                (ParamUi::Gradient, ParamValue::Gradient(stops)) => {
+                    let colors = stops.iter().map(|s| (f64::from(s.pos), [s.color[0], s.color[1], s.color[2], 1.0])).collect();
+                    let opacities = stops.iter().map(|s| (f64::from(s.pos), s.color[3])).collect();
+                    Value::Gradient(filmcraft_effects::effectcraft_keyframe::Gradient { colors, opacities })
+                }
                 (_, ParamValue::Float(f)) => Value::Scalar(if f.is_finite() { f } else { ps.default.as_f64() }),
                 _ => ps.default.clone(),
             }
@@ -330,7 +400,43 @@ fn mix_ec_masked(prev: &Buf, fx: &Buf, cov: &[f32]) -> Buf {
 }
 
 /// Apply a consecutive slice of enabled EffectCraft effects (`"ec.*"`, with or without masks)
-/// in a single linear ↔ sRGB round-trip.
+/// in a single linear ↔ sRGB round-trip, keeping any buffer expansion and returning `[dx, dy]`
+/// translation in layer pixels.
+pub fn apply_chain_with_offset(img: &mut Image, chain: &[(usize, &EffectInstance)], cx: &FxCtx) -> [f64; 2] {
+    if chain.is_empty() {
+        return [0.0, 0.0];
+    }
+    let scale = f64::from(cx.px_scale).clamp(0.0625, 16.0);
+    let layer_size = [(img.w as f64 / scale).max(1.0), (img.h as f64 / scale).max(1.0)];
+    let orig = Buf { img: to_ec_image_in(img, cx.working), offset: [0.0, 0.0], scale };
+    let mut cur = orig.clone();
+    for &(effect_index, e) in chain {
+        if let Some(spec) = filmcraft_effects::find(&e.effect) {
+            let masks_on = e.param("masks_on").and_then(|p| p.value.as_bool()).unwrap_or(true);
+            if masks_on && !e.masks.is_empty() {
+                if cur.offset == [0.0, 0.0] && cur.img.width as usize == img.w && cur.img.height as usize == img.h {
+                    if let Some(cov) = crate::mask::effect_coverage(&e.masks, cx.t, cx.px_scale, img.w, img.h) {
+                        let prev = cur.clone();
+                        let fx = run_spec(spec, e, cx, effect_index, scale, layer_size, &orig, cur);
+                        cur = mix_ec_masked(&prev, &fx, &cov);
+                    } else {
+                        cur = run_spec(spec, e, cx, effect_index, scale, layer_size, &orig, cur);
+                    }
+                } else {
+                    from_ec_buf_in(img, &cur, cx.working);
+                    crate::mask::apply_effect(img, e, cx);
+                    cur = Buf { img: to_ec_image_in(img, cx.working), offset: [0.0, 0.0], scale };
+                }
+            } else {
+                cur = run_spec(spec, e, cx, effect_index, scale, layer_size, &orig, cur);
+            }
+        }
+    }
+    from_ec_buf_expanded(img, &cur, cx.working)
+}
+
+/// Apply a consecutive slice of enabled EffectCraft effects (`"ec.*"`, with or without masks)
+/// in a single linear ↔ sRGB round-trip (cropped to the input `img` dimensions).
 pub fn apply_chain(img: &mut Image, chain: &[(usize, &EffectInstance)], cx: &FxCtx) {
     if chain.is_empty() {
         return;
@@ -378,10 +484,11 @@ fn run_spec(spec: &'static EffectSpec, e: &EffectInstance, cx: &FxCtx, effect_in
         working_space: map_working_space(cx.working),
         working_linear: false,
         float_depth: true,
-        shutter: None,
+        shutter: cx.env.and_then(|env| env.shutter()),
         layer_span: cx.env.map(|env| (0.0, env.clip_seconds().max(0.0))),
     };
-    let ectx = EffectCtx { params: &params, time: cx.seconds, layer_size, seed: instance_seed(cx, effect_index), adjustment: false, env };
+    let adjustment = cx.env.is_some_and(|env| env.is_adjustment());
+    let ectx = EffectCtx { params: &params, time: cx.seconds, layer_size, seed: instance_seed(cx, effect_index), adjustment, env };
     (spec.render)(&ectx, in_buf)
 }
 
@@ -568,5 +675,36 @@ mod tests {
                 assert!((got - want).abs() <= tol, "HDR round-trip mismatch in {working:?}: got {got}, want {want}");
             }
         }
+    }
+
+    #[test]
+    fn expanded_buf_preserves_offset_and_out_of_bounds_pixels() {
+        let mut img = Image::filled(4, 4, [0.0, 0.0, 0.0, 0.0]);
+        let mut buf = Buf { img: EcImage { width: 8, height: 6, data: vec![[0.0, 0.0, 0.0, 0.0]; 48] }, offset: [-2.0, -1.0], scale: 1.0 };
+        buf.img.data[0] = [0.5, 0.25, 0.75, 1.0];
+        let offset = from_ec_buf_expanded(&mut img, &buf, WorkingSpace::Rec709);
+        assert_eq!(offset, [-2.0, -1.0]);
+        assert_eq!((img.w, img.h), (8, 6));
+        assert!(img.px[0] > 0.2 && img.px[3] == 1.0);
+    }
+
+    #[test]
+    fn to_ec_image_into_reuses_buffer_and_bridge_host_queries_aux_and_comp_scene() {
+        let img = Image::filled(4, 4, [0.5, 0.25, 0.125, 1.0]);
+        let mut scratch = Vec::with_capacity(64);
+        let ptr_before = scratch.as_ptr();
+        to_ec_image_into(&img, WorkingSpace::Rec709, &mut scratch);
+        assert_eq!(scratch.len(), 16);
+        assert_eq!(scratch.as_ptr(), ptr_before);
+
+        let env = MockEnv;
+        let mut cx = test_cx();
+        cx.env = Some(&env);
+        let inst = find_effect("ec.color.tint").unwrap().instance();
+        let spec = filmcraft_effects::find("ec.color.tint").unwrap();
+        let orig = Buf::default();
+        let host = BridgeHost { orig: &orig, spec, inst: &inst, cx: &cx, scale: 1.0, layer_size: [4.0, 4.0], layer_cache: Mutex::new(HashMap::new()) };
+        assert!(host.aux().is_none());
+        assert!(host.comp_scene().is_none());
     }
 }

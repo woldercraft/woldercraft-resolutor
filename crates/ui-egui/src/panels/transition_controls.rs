@@ -122,6 +122,44 @@ pub fn effect_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, id
         ui.painter().line_segment([pos2(list.min.x, y), pos2(list.max.x, y)], Stroke::new(1.0, t.separator));
     };
     egui::ScrollArea::vertical().id_salt(("tr-ec-scroll", id.0)).auto_shrink([false, false]).show(&mut child, |ui| {
+        let mut show_actual = ui.data_mut(|d| *d.get_temp_mut_or(egui::Id::unique("tr_show_actual_sources"), false));
+        let mut start_pct = (x.start_pct() * 100.0).round();
+        let mut end_pct = (x.end_pct() * 100.0).round();
+        ui.horizontal(|ui| {
+            let thumb = vec2(46.0, 28.0);
+            for (tag, label, is_a) in [("previewA", "A", true), ("previewB", "B", false)] {
+                let (r, _) = ui.allocate_exact_size(thumb, Sense::hover());
+                let fill = if show_actual { if is_a { t.pill_active_bg } else { t.accent.gamma_multiply(0.55) } } else { t.panel_bg };
+                ui.painter().rect_filled(r, 2.0, fill);
+                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), t.text);
+                elems.push((format!("effectControls.transition.{tag}"), r, label.into()));
+            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Start"));
+                    let sr = ui.add(egui::Slider::new(&mut start_pct, 0.0..=100.0).suffix("%").max_decimals(0));
+                    elems.push(("effectControls.transition.start".into(), sr.rect, format!("{start_pct:.0}%")));
+                    if sr.changed() {
+                        changes.push(json!({"startPct": (start_pct / 100.0).clamp(0.0, 1.0), "merge": true, "begin": sr.drag_started()}));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tl!("End"));
+                    let er = ui.add(egui::Slider::new(&mut end_pct, 0.0..=100.0).suffix("%").max_decimals(0));
+                    elems.push(("effectControls.transition.end".into(), er.rect, format!("{end_pct:.0}%")));
+                    if er.changed() {
+                        changes.push(json!({"endPct": (end_pct / 100.0).clamp(0.0, 1.0), "merge": true, "begin": er.drag_started()}));
+                    }
+                });
+            });
+        });
+        let scr = ui.checkbox(&mut show_actual, tl!("Show Actual Sources"));
+        elems.push(("effectControls.transition.showActualSources".into(), scr.rect, show_actual.to_string()));
+        if scr.changed() {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("tr_show_actual_sources"), show_actual));
+        }
+        ui.add_space(4.0);
         egui::Grid::new(("tr-ec-grid", id.0)).num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label(tl!("Duration"));
             let mut frames = rate.frame_at(x.duration).max(1);

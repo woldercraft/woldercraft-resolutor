@@ -16,7 +16,7 @@ pub(crate) use blur::bokeh;
 pub use blur::{KERNEL_REACH, bokeh_kernel};
 mod color;
 pub(crate) use color::cdl;
-mod distort;
+pub(crate) mod distort;
 mod immersive;
 mod lights;
 mod stylize;
@@ -35,7 +35,10 @@ use crate::effects::FxCtx;
 use crate::image::Image;
 use crate::{RenderOptions, SourceProvider};
 
-pub use temporal::{StabilizerPath, clear_stabilizer_cache, stabilizer_path};
+pub use temporal::{
+    StabilizeMode, StabilizerPath, analyze_clip_stabilizer, analyze_stabilizer_with_progress, clear_stabilizer_cache, deserialize_stabilizer_path,
+    serialize_stabilizer_path, stabilizer_path,
+};
 pub(crate) use text::film_time_format;
 
 /// What an effect may know about the clip beyond its own pixels.
@@ -63,6 +66,22 @@ pub trait FxEnv: Sync {
     fn clip_offset(&self) -> f64;
     fn frame_rate(&self) -> f64;
     fn media_timecode(&self) -> String;
+    /// Whether the evaluated item is an adjustment layer.
+    fn is_adjustment(&self) -> bool {
+        false
+    }
+    /// Composition motion-blur shutter `(angle_deg, phase_deg, samples_per_frame)` when active.
+    fn shutter(&self) -> Option<(f64, f64, u32)> {
+        None
+    }
+    /// Optional auxiliary 3D/EXR channels for the clip source.
+    fn aux_channels(&self) -> Option<std::sync::Arc<filmcraft_effects::AuxChannels>> {
+        None
+    }
+    /// Optional composition camera & first light relative to the clip layer.
+    fn comp_scene(&self) -> Option<filmcraft_effects::CompScene> {
+        None
+    }
     /// The sequence time now in `display` (Feet + Frames, Frames, ...); `None` when the host can't
     /// format it, and the burn-in falls back to the sequence timecode.
     fn sequence_time(&self, _display: TimeDisplay) -> Option<String> {
@@ -530,10 +549,8 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         // Adjust / Color / Image Control / Keying / Utility colour
         "lighting_effects" => color::lighting(img, e, cx),
         "logo_cutout" => color::logo_cutout(img, e, cx),
-        "ultra_key" => color::ultra_key(img, e, cx),
         "track_matte" => color::track_matte(img, e, cx),
         "cineon_converter" => color::cineon(img, e, cx),
-        "noise" | "noise_legacy" => color::noise(img, e, cx),
         // Blur & Sharpen
         "channel_blur" => blur::channel_blur(img, e, cx),
         "compound_blur" => blur::compound(img, e, cx),
@@ -542,9 +559,7 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         "gaussian_blur_legacy" => alias(img, "gaussian_blur"),
         "directional_blur_legacy" => alias(img, "directional_blur"),
         // Distort / Transform / Utility geometry
-        "corner_pin" => distort::corner_pin(img, e, cx),
         "magnify" | "magnify_legacy" => distort::magnify(img, e, cx),
-        "spherize" => distort::spherize(img, e, cx),
         "turbulent_displace" => distort::turbulent_displace(img, e, cx),
         "rotate_3d" => distort::rotate_3d(img, e, cx),
         "grow" | "shrink" => distort::grow(img, e, cx),
@@ -557,8 +572,6 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         "clone" => distort::clone_fx(img, e, cx),
         "auto_align" => distort::auto_align(img, e, cx),
         "rounded_crop" => distort::rounded_crop(img, e, cx),
-        "mosaic" | "mosaic_legacy" => distort::mosaic(img, e, cx),
-        "twirl_legacy" => alias(img, "twirl"),
         // Lights & Glows
         "echo_glow" => lights::echo_glow(img, e, cx),
         "edge_glow" => lights::edge_glow(img, e, cx),

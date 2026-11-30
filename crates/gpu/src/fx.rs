@@ -84,6 +84,31 @@ const OP_HDR_WHEELS: u32 = 58;
 const OP_RGB_MIXER: u32 = 59;
 const OP_CST: u32 = 60;
 const OP_NODE_SIZING: u32 = 61;
+const OP_LUMA_KEY: u32 = 62;
+const OP_COLOR_KEY: u32 = 63;
+const OP_CORNER_PIN: u32 = 64;
+const OP_MOSAIC: u32 = 65;
+const OP_TWIRL: u32 = 66;
+const OP_WAVE_WARP: u32 = 67;
+const OP_LENS_DISTORTION: u32 = 68;
+const OP_SPHERIZE: u32 = 69;
+const OP_SHADOW_PREP: u32 = 70;
+const OP_SHADOW_OVER: u32 = 71;
+const OP_BASIC_3D: u32 = 72;
+const OP_NOISE: u32 = 73;
+const OP_ULTRA_KEY_MATTE: u32 = 74;
+const OP_ULTRA_KEY_CHOKE: u32 = 75;
+const OP_ULTRA_KEY_APPLY: u32 = 76;
+const OP_OPACITY_MASK: u32 = 77;
+const OP_ADJUST_MIX: u32 = 78;
+const OP_DOWNSAMPLE_2X: u32 = 79;
+const OP_DAG_MASK_WHITE: u32 = 80;
+const OP_DAG_ZERO: u32 = 81;
+const OP_DAG_SETTINGS: u32 = 82;
+const OP_DAG_MERGE: u32 = 83;
+const OP_EC_GLOW_EXTRACT: u32 = 84;
+const OP_EC_GLOW_COMBINE: u32 = 85;
+const OP_EC_TURBULENT_DISPLACE: u32 = 86;
 
 type Target = (wgpu::Texture, wgpu::TextureView);
 
@@ -94,9 +119,9 @@ struct CachedTex<T> {
     last_used: u64,
 }
 
-fn evict_lru_tex<T>(cache: &mut HashMap<usize, CachedTex<T>>, limit: usize) {
+fn evict_lru_tex<K: Eq + std::hash::Hash + Clone, T>(cache: &mut HashMap<K, CachedTex<T>>, limit: usize) {
     while cache.len() >= limit {
-        let Some(&oldest_key) = cache.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k) else {
+        let Some(oldest_key) = cache.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone()) else {
             break;
         };
         cache.remove(&oldest_key);
@@ -114,6 +139,8 @@ pub(crate) struct FxStage {
     lut_cache: HashMap<usize, CachedTex<filmcraft_color::Lut3d>>,
     curve_cache: HashMap<usize, CachedTex<Vec<[f32; 4]>>>,
     mask_cache: HashMap<usize, CachedTex<Vec<f32>>>,
+    flat_mask_cache: HashMap<(usize, u32, u32), CachedTex<Vec<filmcraft_render::mask::FlatMask>>>,
+    gpu_mask: crate::GpuMask,
     cache_tick: u64,
     uniform_buffers: Vec<wgpu::Buffer>,
     uniform_buffer_idx: usize,
@@ -270,6 +297,8 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         FxOp::LeaveColor { amount, key_hue, tol, soft } => out.push(step(OP_LEAVE_COLOR, [0; 4], &[*amount, *key_hue, *tol, *soft])),
         FxOp::ChangeToColor { from_hue, to_hue, tol, soft } => out.push(step(OP_CHANGE_TO_COLOR, [0; 4], &[*from_hue, *to_hue, *tol, *soft])),
         FxOp::ColorPass { key, sim, reverse } => out.push(step(OP_COLOR_PASS, [*reverse as u32, 0, 0, 0], &[key[0], key[1], key[2], *sim])),
+        FxOp::ColorKey { kycc, tol, soft } => out.push(step(OP_COLOR_KEY, [0; 4], &[kycc[0], kycc[1], kycc[2], *tol, *soft])),
+        FxOp::LumaKey { th, cut, invert } => out.push(step(OP_LUMA_KEY, [*invert as u32, 0, 0, 0], &[*th, *cut])),
         FxOp::Gamma { g } => out.push(step(OP_GAMMA, [0; 4], &[*g])),
         FxOp::Levels { ib, iw, ob, ow, g } => out.push(step(OP_LEVELS, [0; 4], &[*ib, *iw, *ob, *ow, *g])),
         FxOp::Extract { lo, hi, soft, invert } => out.push(step(OP_EXTRACT, [*invert as u32, 0, 0, 0], &[*lo, *hi, *soft])),
@@ -324,15 +353,114 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         FxOp::Crop { x0, x1, y0, y1, feather } => out.push(step(OP_CROP, [0; 4], &[*x0, *x1, *y0, *y1, *feather])),
         FxOp::Resample(r) => {
             let op = if (r.opacity - 1.0).abs() < 1e-6 { 1.0 } else { r.opacity };
-            match &r.inv {
-                Some(m) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
-                None => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
+            match (&r.inv, r.rect[0]) {
+                (Some(forward), u32::MAX) => {
+                    let mut m = *forward;
+                    let (mut cur_w, mut cur_h) = (w, h);
+                    for _ in 0..16 {
+                        let sx = (m.a * m.a + m.b * m.b).sqrt();
+                        let sy = (m.c * m.c + m.d * m.d).sqrt();
+                        let minify = 1.0 / sx.min(sy).max(1e-6);
+                        if !(minify >= 2.0 && cur_w >= 4 && cur_h >= 4) {
+                            break;
+                        }
+                        out.push(step(OP_DOWNSAMPLE_2X, [cur_w, cur_h, 0, 0], &[]));
+                        cur_w = (cur_w / 2).max(1);
+                        cur_h = (cur_h / 2).max(1);
+                        m = m.then_apply(&filmcraft_geom::Affine::scale(2.0, 2.0));
+                    }
+                    if let Some(inv) = m.inverse() {
+                        let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, cur_w as f64, cur_h as f64));
+                        let y0 = (b.y.floor().max(0.0) as u32).min(h);
+                        let y1 = (b.bottom().ceil().max(0.0) as u32).min(h);
+                        let x0 = (b.x.floor().max(0.0) as u32).min(w);
+                        let x1 = (b.right().ceil().max(0.0) as u32).min(w);
+                        let rect = [x0, x1, y0.min(y1), y1];
+                        out.push(step(
+                            OP_RESAMPLE,
+                            rect,
+                            &[inv.a as f32, inv.b as f32, inv.c as f32, inv.d as f32, inv.e as f32, inv.f as f32, op, 1.0, cur_w as f32, cur_h as f32],
+                        ));
+                    } else {
+                        out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8]));
+                    }
+                }
+                (Some(m), _) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
+                (None, _) => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
             }
         }
         FxOp::HFlip => out.push(step(OP_HFLIP, [0; 4], &[])),
         FxOp::VFlip => out.push(step(OP_VFLIP, [0; 4], &[])),
         FxOp::Mirror { cx, cy, nx, ny } => out.push(step(OP_MIRROR, [0; 4], &[*cx, *cy, *nx, *ny])),
         FxOp::Offset { dx, dy, blend } => out.push(step(OP_OFFSET, [0; 4], &[*dx, *dy, *blend])),
+        FxOp::CornerPin { inv: Some(m), w, h } => {
+            out.push(step(OP_CORNER_PIN, [0; 4], &[m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], *w, *h]));
+        }
+        FxOp::CornerPin { inv: None, .. } => {}
+        FxOp::Mosaic { bw, bh, nx, ny, soft } => out.push(step(OP_MOSAIC, [*nx, *ny, 0, 0], &[*bw, *bh, *soft])),
+        FxOp::Twirl { cx, cy, ang, rad } => out.push(step(OP_TWIRL, [0; 4], &[*cx, *cy, *ang, *rad])),
+        FxOp::WaveWarp { hgt, wid, ux, uy, phase } => out.push(step(OP_WAVE_WARP, [0; 4], &[*hgt, *wid, *ux, *uy, *phase])),
+        FxOp::LensDistortion { k, cx, cy, norm } => out.push(step(OP_LENS_DISTORTION, [0; 4], &[*k, *cx, *cy, *norm])),
+        FxOp::Spherize { cx, cy, r } => {
+            if *r >= 0.5 {
+                out.push(step(OP_SPHERIZE, [0; 4], &[*cx, *cy, *r]));
+            }
+        }
+        FxOp::DropShadow { dx, dy, color, opacity, rx, ry, only } => {
+            let start = out.len();
+            out.push(step(OP_SHADOW_PREP, [0; 4], &[*dx, *dy, *opacity, 0.0, color[0], color[1], color[2]]));
+            boxes(rx, false, false, &mut out);
+            boxes(ry, true, false, &mut out);
+            if !*only {
+                for s in &mut out[start..] {
+                    s.preserve_orig = true;
+                }
+                let mut over = step(OP_SHADOW_OVER, [0; 4], &[]);
+                over.combine = true;
+                out.push(over);
+            }
+        }
+        FxOp::Basic3d { n, u, v, focal, z0 } => {
+            out.push(step(OP_BASIC_3D, [0; 4], &[n[0], n[1], n[2], *focal, u[0], u[1], u[2], *z0, v[0], v[1], v[2], n[2] * z0]))
+        }
+        FxOp::Noise { amt, colored, clip, grain, seed } => {
+            if *amt > 0.0 {
+                out.push(step(OP_NOISE, [*colored as u32, *clip as u32, *seed, 0], &[*amt, *grain]));
+            }
+        }
+        FxOp::UltraKey(uk) => {
+            let mut matte = step(OP_ULTRA_KEY_MATTE, [0; 4], &[uk.k[0], uk.k[1], uk.k[2], uk.kmag2, uk.highlight, uk.shadow, uk.tol, uk.pedestal, uk.gain]);
+            matte.preserve_orig = true;
+            matte.save_key = !uk.choke_rx.is_empty() || !uk.choke_ry.is_empty();
+            out.push(matte);
+            if !uk.choke_rx.is_empty() || !uk.choke_ry.is_empty() {
+                let start = out.len();
+                boxes(&uk.choke_rx, false, false, &mut out);
+                boxes(&uk.choke_ry, true, false, &mut out);
+                for s in &mut out[start..] {
+                    s.preserve_orig = true;
+                }
+                let mut choke = step(OP_ULTRA_KEY_CHOKE, [0; 4], &[uk.choke * 0.5]);
+                choke.preserve_orig = true;
+                choke.use_key = true;
+                out.push(choke);
+            }
+            if !uk.soften_rx.is_empty() || !uk.soften_ry.is_empty() {
+                let start = out.len();
+                boxes(&uk.soften_rx, false, false, &mut out);
+                boxes(&uk.soften_ry, true, false, &mut out);
+                for s in &mut out[start..] {
+                    s.preserve_orig = true;
+                }
+            }
+            let mut apply = step(
+                OP_ULTRA_KEY_APPLY,
+                [uk.output, uk.dom, uk.cc as u32, 0],
+                &[uk.contrast, uk.mid, uk.spill, uk.desat, uk.range, uk.sluma, uk.cc_s, uk.cc_h, uk.cc_l],
+            );
+            apply.combine = true;
+            out.push(apply);
+        }
         FxOp::AscCdl { slope: s, offset: o, power: p, sat } => {
             out.push(step(OP_ASC_CDL, [0; 4], &[s[0], s[1], s[2], *sat, o[0], o[1], o[2], 0.0, p[0], p[1], p[2]]));
         }
@@ -356,8 +484,30 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         }
         FxOp::Lumetri(op) => push_lumetri_steps(op, false, &mut out),
         FxOp::ColorDag(dag) => push_color_dag_steps(dag, &mut out),
+        FxOp::VfxDag(dag) => push_vfx_dag_steps(dag, w, h, &mut out),
+        FxOp::EcGlow { thr, intensity, alpha_based, use_colors, ca, cb, looping, loops, phase, mid, mode, rx, ry } => {
+            let mut ext = step(
+                OP_EC_GLOW_EXTRACT,
+                [u32::from(*alpha_based), u32::from(*use_colors), *looping, 0],
+                &[*thr, *loops, *phase, *mid, ca[0], ca[1], ca[2], 0.0, cb[0], cb[1], cb[2]],
+            );
+            ext.preserve_orig = true;
+            out.push(ext);
+            let blur_start = out.len();
+            boxes(rx, false, false, &mut out);
+            boxes(ry, true, false, &mut out);
+            for s in &mut out[blur_start..] {
+                s.preserve_orig = true;
+            }
+            let mut comb = step(OP_EC_GLOW_COMBINE, [*mode, u32::from(*alpha_based), 0, 0], &[*intensity]);
+            comb.combine = true;
+            out.push(comb);
+        }
+        FxOp::EcTurbulentDisplace { kind, amount, size, off_x, off_y, octaves, evo, cycle, seed, pin, locked } => {
+            out.push(step(OP_EC_TURBULENT_DISPLACE, [*kind, *pin, u32::from(*locked), *seed], &[*amount, *size, *off_x, *off_y, *octaves, *evo, *cycle]));
+        }
         FxOp::Masked { inner, mask } => {
-            if mask.w == w && mask.h == h && mask.cov.len() == (w as usize).saturating_mul(h as usize) {
+            if mask.is_valid_for(w, h) {
                 let mut inner_steps = steps(inner, w, h);
                 if let Some(first) = inner_steps.first_mut() {
                     first.mask_save = true;
@@ -367,6 +517,30 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
                     mix_step.mask = Some(mask.clone());
                     out.push(mix_step);
                 }
+            }
+        }
+        FxOp::OpacityMask(mask) => {
+            if mask.is_valid_for(w, h) {
+                let mut s = step(OP_OPACITY_MASK, [0; 4], &[]);
+                s.mask = Some(mask.clone());
+                out.push(s);
+            }
+        }
+        FxOp::AdjustMix { inner, opacity, mask } => {
+            let mut inner_steps = Vec::new();
+            for op in inner {
+                inner_steps.extend(steps(op, w, h));
+            }
+            if let Some(first) = inner_steps.first_mut() {
+                first.mask_save = true;
+                out.extend(inner_steps);
+                let has_mask = mask.as_ref().is_some_and(|m| m.is_valid_for(w, h));
+                let mut mix_step = step(OP_ADJUST_MIX, [u32::from(has_mask), 0, 0, 0], &[opacity.clamp(0.0, 1.0)]);
+                mix_step.mask_mix = true;
+                if has_mask {
+                    mix_step.mask = mask.clone();
+                }
+                out.push(mix_step);
             }
         }
     }
@@ -879,6 +1053,132 @@ fn push_color_dag_steps(dag: &filmcraft_render::color_graph::ColorDagOp, out: &m
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
+fn push_vfx_dag_steps(dag: &filmcraft_render::vfx_dag::VfxDagOp, w: u32, h: u32, out: &mut Vec<Step>) {
+    use filmcraft_project::{LayerBlendMode, MergeOperator};
+    use filmcraft_render::vfx_dag::{VfxDagInstr, VfxDagMask, VfxDagSettings};
+
+    let dag_start = out.len();
+    let apply_mask = |s: &mut Step, settings: &VfxDagSettings| -> u32 {
+        match &settings.mask {
+            None => 0,
+            Some(VfxDagMask::Coverage(cov)) => {
+                s.mask = Some(cov.clone());
+                1
+            }
+            Some(VfxDagMask::ImageSlot(slot)) => {
+                s.dag_mask = Some(*slot);
+                2
+            }
+        }
+    };
+    let channels_bits = |ch: [bool; 4]| -> u32 { u32::from(ch[0]) | (u32::from(ch[1]) << 1) | (u32::from(ch[2]) << 2) | (u32::from(ch[3]) << 3) };
+
+    for instr in &dag.instrs {
+        match instr {
+            VfxDagInstr::Zero { out_slot } => {
+                let mut s = step(OP_DAG_ZERO, [0; 4], &[]);
+                s.dag_save = Some(*out_slot);
+                out.push(s);
+            }
+            VfxDagInstr::MaskWhite { cov, out_slot } => {
+                let mut s = step(OP_DAG_MASK_WHITE, [0; 4], &[]);
+                s.mask = Some(cov.clone());
+                s.dag_save = Some(*out_slot);
+                out.push(s);
+            }
+            VfxDagInstr::Effect { in_slot, ops, settings, out_slot } => {
+                let mut inner = Vec::new();
+                for op in ops {
+                    inner.extend(steps(op, w, h));
+                }
+                if let Some(first) = inner.first_mut() {
+                    first.dag_load_cur = Some(*in_slot);
+                    if settings.is_identity() {
+                        if let Some(last) = inner.last_mut() {
+                            last.dag_save = Some(*out_slot);
+                        }
+                        out.extend(inner);
+                    } else {
+                        out.extend(inner);
+                        let mut s = step(
+                            OP_DAG_SETTINGS,
+                            [0, channels_bits(settings.channels), u32::from(settings.invert_mask), u32::from(settings.multiply_by_mask)],
+                            &[settings.blend],
+                        );
+                        s.i1[0] = apply_mask(&mut s, settings);
+                        s.dag_aux = Some(*in_slot);
+                        s.dag_save = Some(*out_slot);
+                        out.push(s);
+                    }
+                } else if !settings.is_identity() {
+                    let mut s = step(
+                        OP_DAG_SETTINGS,
+                        [0, channels_bits(settings.channels), u32::from(settings.invert_mask), u32::from(settings.multiply_by_mask)],
+                        &[settings.blend],
+                    );
+                    s.i1[0] = apply_mask(&mut s, settings);
+                    s.dag_load_cur = Some(*in_slot);
+                    s.dag_aux = Some(*in_slot);
+                    s.dag_save = Some(*out_slot);
+                    out.push(s);
+                }
+            }
+            VfxDagInstr::Merge { bg_slot, fg_slot, fg_xform, blend_mode, operator, settings, out_slot } => {
+                let had_xform = if let Some(xf) = fg_xform {
+                    let mut xf_steps = steps(xf, w, h);
+                    if let Some(first) = xf_steps.first_mut() {
+                        first.dag_load_cur = Some(*fg_slot);
+                        out.extend(xf_steps);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let mode_code = match blend_mode {
+                    LayerBlendMode::Normal => 0,
+                    LayerBlendMode::Multiply => 1,
+                    LayerBlendMode::Screen => 2,
+                    LayerBlendMode::Overlay => 3,
+                    LayerBlendMode::SoftLight => 4,
+                    LayerBlendMode::HardLight => 5,
+                    LayerBlendMode::Add => 6,
+                    LayerBlendMode::Subtract => 7,
+                    LayerBlendMode::Darken => 8,
+                    LayerBlendMode::Lighten => 9,
+                    LayerBlendMode::Color => 10,
+                    LayerBlendMode::Luminosity => 11,
+                };
+                let op_code = match operator {
+                    MergeOperator::Over => 0,
+                    MergeOperator::In => 1,
+                    MergeOperator::Out => 2,
+                    MergeOperator::Atop => 3,
+                    MergeOperator::Xor => 4,
+                };
+                let flags = channels_bits(settings.channels) | (u32::from(settings.invert_mask) << 4) | (u32::from(settings.multiply_by_mask) << 5);
+                let mut s = step(OP_DAG_MERGE, [0, mode_code, op_code, flags], &[settings.blend]);
+                s.i1[0] = apply_mask(&mut s, settings);
+                if !had_xform {
+                    s.dag_load_cur = Some(*fg_slot);
+                }
+                s.dag_aux = Some(*bg_slot);
+                s.dag_save = Some(*out_slot);
+                out.push(s);
+            }
+        }
+    }
+
+    if let Some(first) = out.get_mut(dag_start) {
+        first.dag_save_zero = true;
+    }
+    if let Some(last) = out.last_mut() {
+        last.dag_final_cur = Some(dag.output_slot);
+    }
+}
+
 fn push_qualifier_refine_steps(hsl: &filmcraft_render::gpufx::HslSecondaryParams, out: &mut Vec<Step>) {
     let sample_count = hsl.samples_3d.len().min(64) as u32;
     let p = [
@@ -937,7 +1237,7 @@ impl FxStage {
             && l.max_compute_workgroups_per_dimension >= 1
     }
 
-    pub(crate) fn new(device: &wgpu::Device, composite: &wgpu::ShaderModule, layer_bgl: &wgpu::BindGroupLayout) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, composite: &wgpu::ShaderModule, layer_bgl: &wgpu::BindGroupLayout) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("filmcraft-fx"),
             source: wgpu::ShaderSource::Wgsl(include_str!("fx.wgsl").into()),
@@ -1018,6 +1318,8 @@ impl FxStage {
             lut_cache: HashMap::new(),
             curve_cache: HashMap::new(),
             mask_cache: HashMap::new(),
+            flat_mask_cache: HashMap::new(),
+            gpu_mask: crate::GpuMask::new(device, queue),
             cache_tick: 0,
             uniform_buffers: Vec::new(),
             uniform_buffer_idx: 0,
@@ -1031,6 +1333,7 @@ impl FxStage {
         self.lut_cache.clear();
         self.curve_cache.clear();
         self.mask_cache.clear();
+        self.flat_mask_cache.clear();
         self.pool.clear();
     }
 
@@ -1159,6 +1462,30 @@ impl FxStage {
     }
 
     fn mask_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mask: &MaskCoverage) -> wgpu::TextureView {
+        if let Some(flat) = &mask.flat {
+            let (width, height) = (mask.w.max(1), mask.h.max(1));
+            let key = (Arc::as_ptr(flat) as usize, width, height);
+            let tick = self.next_cache_tick();
+            if let Some(entry) = self.flat_mask_cache.get_mut(&key) {
+                entry.last_used = tick;
+                return entry.view.clone();
+            }
+            evict_lru_tex(&mut self.flat_mask_cache, 32);
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("filmcraft-fx-gpu-mask"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FX_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            self.gpu_mask.render_to_texture(flat, width, height, &view);
+            self.flat_mask_cache.insert(key, CachedTex { _keep: flat.clone(), _tex: texture, view: view.clone(), last_used: tick });
+            return view;
+        }
         let key = Arc::as_ptr(&mask.cov) as usize;
         let tick = self.next_cache_tick();
         if let Some(entry) = self.mask_cache.get_mut(&key) {

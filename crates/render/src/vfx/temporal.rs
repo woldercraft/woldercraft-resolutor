@@ -219,13 +219,65 @@ pub fn auto_reframe(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 
 // ------------------------------------------------------------------ Warp Stabilizer
 
+/// Motion estimation / warp model for Warp Stabilizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StabilizeMode {
+    Position,
+    PositionScaleRotation,
+    Perspective,
+    SubspaceWarp,
+}
+
+impl StabilizeMode {
+    pub fn from_choice(c: u32) -> Self {
+        match c {
+            0 => Self::Position,
+            1 => Self::PositionScaleRotation,
+            2 => Self::Perspective,
+            _ => Self::SubspaceWarp,
+        }
+    }
+
+    fn track_method(self) -> TrackMethod {
+        match self {
+            Self::Position => TrackMethod::Position,
+            _ => TrackMethod::PositionScaleRotation,
+        }
+    }
+}
+
 /// A clip's analysed camera motion: per-frame steps (frame k → k+1) in analysis pixels.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StabilizerPath {
     pub w: usize,
     pub h: usize,
     pub steps: Vec<Affine>,
     pub fps: f64,
+    /// Per-step 4×4 grid local `(dx, dy)` displacements in analysis pixels (Perspective & Subspace Warp).
+    #[serde(default)]
+    pub mesh_steps: Option<Vec<[[f64; 2]; 16]>>,
+}
+
+pub fn serialize_stabilizer_path(path: &StabilizerPath) -> Option<String> {
+    serde_json::to_string(path).ok()
+}
+
+pub fn deserialize_stabilizer_path(raw: &str) -> Option<Arc<StabilizerPath>> {
+    serde_json::from_str::<StabilizerPath>(raw).ok().map(Arc::new)
+}
+
+pub fn install_stabilizer_path(clip_key: u64, mode: StabilizeMode, detailed: bool, path: Arc<StabilizerPath>) {
+    let key = stabilizer_cache_key(clip_key, mode, detailed);
+    if let Ok(mut c) = path_cache().lock() {
+        if c.len() > 64 {
+            c.clear();
+        }
+        c.insert(key, path);
+    }
+}
+
+fn stabilizer_cache_key(clip_key: u64, mode: StabilizeMode, detailed: bool) -> u64 {
+    clip_key ^ (mode as u64).wrapping_mul(0x9E37_79B9) ^ (detailed as u64).wrapping_mul(0x51_7CC1)
 }
 
 type PathCache = Mutex<HashMap<u64, Arc<StabilizerPath>>>;
@@ -251,14 +303,14 @@ pub(super) const ANALYSIS_BLOCK: usize = 64;
 /// that could be read. Frames are made `block` at a time, in parallel, and dropped once the steps
 /// they take part in are known; only the last frame of a block stays for the next one. `None` when
 /// cancelled or when no frame could be read.
-pub(super) fn chunked_steps<T: Send + Sync>(
+pub(super) fn chunked_steps<T: Send + Sync, S: Default + Send + Sync>(
     n: usize,
     block: usize,
     decode: impl Fn(usize) -> Option<T> + Sync,
     size: impl Fn(&T) -> (usize, usize) + Sync,
-    step: impl Fn(&T, &T, (usize, usize)) -> Affine + Sync,
+    step: impl Fn(&T, &T, (usize, usize)) -> S + Sync,
     cancelled: impl Fn() -> bool + Sync,
-) -> Option<(Vec<Affine>, (usize, usize))> {
+) -> Option<(Vec<S>, (usize, usize))> {
     let block = block.max(1);
     let mut steps = Vec::with_capacity(n.saturating_sub(1));
     let mut dims = None;
@@ -279,11 +331,11 @@ pub(super) fn chunked_steps<T: Send + Sync>(
         if dims.is_none() {
             dims = frames.iter().flatten().next().map(&size);
         }
-        let pairs: Vec<Affine> = (0..frames.len().saturating_sub(1))
+        let pairs: Vec<S> = (0..frames.len().saturating_sub(1))
             .into_par_iter()
             .map(|i| match (&frames[i], &frames[i + 1], dims) {
                 (Some(a), Some(b), Some(d)) if size(a).0 == size(b).0 => step(a, b, d),
-                _ => Affine::IDENTITY,
+                _ => S::default(),
             })
             .collect();
         steps.extend(pairs);
@@ -295,8 +347,55 @@ pub(super) fn chunked_steps<T: Send + Sync>(
 
 /// Analyse (or fetch the cached analysis of) the clip `env` describes.
 pub fn stabilizer_path(env: &dyn FxEnv, now: f64, method: TrackMethod, detailed: bool) -> Option<Arc<StabilizerPath>> {
-    let key = env.clip_key() ^ (method as u64).wrapping_mul(0x9E37) ^ (detailed as u64).wrapping_mul(0x51_7CC1);
+    let mode = match method {
+        TrackMethod::Position => StabilizeMode::Position,
+        _ => StabilizeMode::PositionScaleRotation,
+    };
+    analyze_stabilizer_with_progress(env, now, mode, detailed, |_| {}, filmcraft_media::cancel::cancelled)
+}
+
+/// Analyse (or fetch cached) stabilizer path for `mode`, reporting progress `0.0..=1.0` and
+/// supporting cooperative cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_clip_stabilizer(
+    project: &filmcraft_project::Project,
+    seq: &filmcraft_project::Sequence,
+    item: &filmcraft_project::TrackItem,
+    sources: &dyn crate::SourceProvider,
+    mode: StabilizeMode,
+    detailed: bool,
+    on_progress: impl Fn(f32) + Sync,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Option<Arc<StabilizerPath>> {
+    let src = crate::source_size(project, item.item).unwrap_or((seq.settings.width.max(1), seq.settings.height.max(1)));
+    let env = super::ItemEnv {
+        project,
+        seq,
+        item,
+        t: item.start,
+        opts: crate::RenderOptions::default(),
+        sources,
+        want: 1.0,
+        layer_size: (src.0 as usize, src.1 as usize),
+        layer_to_output: filmcraft_geom::Affine::IDENTITY,
+        tc: "",
+    };
+    analyze_stabilizer_with_progress(&env, 0.0, mode, detailed, on_progress, cancelled)
+}
+
+/// Analyse (or fetch cached) stabilizer path for `mode`, reporting progress `0.0..=1.0` and
+/// supporting cooperative cancellation.
+pub fn analyze_stabilizer_with_progress(
+    env: &dyn FxEnv,
+    now: f64,
+    mode: StabilizeMode,
+    detailed: bool,
+    on_progress: impl Fn(f32) + Sync,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Option<Arc<StabilizerPath>> {
+    let key = stabilizer_cache_key(env.clip_key(), mode, detailed);
     if let Some(p) = path_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+        on_progress(1.0);
         return Some(p);
     }
     let fps = env.frame_rate().max(1.0);
@@ -304,27 +403,62 @@ pub fn stabilizer_path(env: &dyn FxEnv, now: f64, method: TrackMethod, detailed:
     let src_w = env.source_size().0.max(1) as f32;
     let target_w = if detailed { 960.0 } else { 480.0 };
     let scale = (target_w / src_w).min(1.0);
-    // A few frames at a time: holding the pyramid of every frame of a long clip (a 10-minute clip
-    // at 30 fps is 18,000 of them) took tens of gigabytes and ended the process (#1381).
-    let (steps, (w, h)) = chunked_steps(
+    let needs_mesh = matches!(mode, StabilizeMode::Perspective | StabilizeMode::SubspaceWarp);
+    let tm = mode.track_method();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let (raw_steps, (w, h)) = chunked_steps(
         n,
         ANALYSIS_BLOCK,
-        |k| env.source_frame(k as f64 / fps - now, scale).map(|f| Prepared::new(gray_of(&f))),
+        |k| {
+            let res = env.source_frame(k as f64 / fps - now, scale).map(|f| Prepared::new(gray_of(&f)));
+            let c = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            on_progress((c as f32 / n.max(1) as f32).clamp(0.0, 0.99));
+            res
+        },
         |p: &Prepared| (p.base().w, p.base().h),
         |a: &Prepared, b: &Prepared, (w, h)| {
             let m = 8.0;
             let region = [Vec2::new(m, m), Vec2::new(w as f64 - m, m), Vec2::new(w as f64 - m, h as f64 - m), Vec2::new(m, h as f64 - m)];
-            track_step(a, b, &region, method).map(|s| s.transform).unwrap_or(Affine::IDENTITY)
+            let global = track_step(a, b, &region, tm).map(|s| s.transform).unwrap_or(Affine::IDENTITY);
+            if !needs_mesh {
+                return (global, None);
+            }
+            let mut grid = [[0.0f64; 2]; 16];
+            let cell_w = (w as f64 - 2.0 * m).max(8.0) / 4.0;
+            let cell_h = (h as f64 - 2.0 * m).max(8.0) / 4.0;
+            for gy in 0..4 {
+                for gx in 0..4 {
+                    let x0 = m + gx as f64 * cell_w;
+                    let y0 = m + gy as f64 * cell_h;
+                    let sub = [Vec2::new(x0, y0), Vec2::new(x0 + cell_w, y0), Vec2::new(x0 + cell_w, y0 + cell_h), Vec2::new(x0, y0 + cell_h)];
+                    let lm = track_step(a, b, &sub, TrackMethod::Position).map(|s| s.transform).unwrap_or(global);
+                    grid[gy * 4 + gx] = [lm.e, lm.f];
+                }
+            }
+            (global, Some(grid))
         },
-        filmcraft_media::cancel::cancelled,
-    )?;
-    let path = Arc::new(StabilizerPath { w, h, steps, fps });
+        &cancelled,
+    )
+    .map(|(pairs, dims)| {
+        let mut affs = Vec::with_capacity(pairs.len());
+        let mut meshes = if needs_mesh { Some(Vec::with_capacity(pairs.len())) } else { None };
+        for (a, mg) in pairs {
+            affs.push(a);
+            if let (Some(mv), Some(g)) = (&mut meshes, mg) {
+                mv.push(g);
+            }
+        }
+        ((affs, meshes), dims)
+    })?;
+    let (steps, mesh_steps) = raw_steps;
+    let path = Arc::new(StabilizerPath { w, h, steps, fps, mesh_steps });
     if let Ok(mut c) = path_cache().lock() {
         if c.len() > 64 {
             c.clear();
         }
         c.insert(key, path.clone());
     }
+    on_progress(1.0);
     Some(path)
 }
 
@@ -479,16 +613,166 @@ pub(crate) fn cover_scale(corr: &Affine, w: f64, h: f64, max: f64) -> f64 {
     hi
 }
 
+fn smooth_series_1d(vals: &[f64], sigma: f64, no_motion: bool) -> Vec<f64> {
+    if vals.is_empty() {
+        return Vec::new();
+    }
+    if no_motion {
+        return vec![0.0; vals.len()];
+    }
+    if sigma < 0.25 {
+        return vals.to_vec();
+    }
+    let rad = (sigma * 3.0).ceil() as isize;
+    (0..vals.len())
+        .map(|k| {
+            let mut sum = 0.0;
+            let mut wsum = 0.0;
+            for d in -rad..=rad {
+                let j = (k as isize + d).clamp(0, vals.len() as isize - 1) as usize;
+                let w = (-((d as f64) * (d as f64)) / (2.0 * sigma * sigma)).exp();
+                sum += vals[j] * w;
+                wsum += w;
+            }
+            if wsum > 0.0 { sum / wsum } else { vals[k] }
+        })
+        .collect()
+}
+
+/// Smoothed local `(dx, dy)` residual correction at frame `k` for each of the 16 grid vertices.
+fn smoothed_mesh_corr(path: &StabilizerPath, k: usize, smooth_frames: f64, no_motion: bool) -> [[f64; 2]; 16] {
+    let Some(mesh_steps) = &path.mesh_steps else { return [[0.0; 2]; 16] };
+    let n = path.steps.len() + 1;
+    let mut out = [[0.0f64; 2]; 16];
+    for v in 0..16 {
+        let mut cum_x = vec![0.0f64; n];
+        let mut cum_y = vec![0.0f64; n];
+        for i in 1..n {
+            let step = mesh_steps.get(i - 1).map(|g| g[v]).unwrap_or([0.0, 0.0]);
+            let global = &path.steps[i - 1];
+            // Residual relative to global translation to avoid double-correcting similarity motion.
+            cum_x[i] = cum_x[i - 1] + (step[0] - global.e);
+            cum_y[i] = cum_y[i - 1] + (step[1] - global.f);
+        }
+        let sx = smooth_series_1d(&cum_x, smooth_frames, no_motion);
+        let sy = smooth_series_1d(&cum_y, smooth_frames, no_motion);
+        out[v] = [sx[k] - cum_x[k], sy[k] - cum_y[k]];
+    }
+    out
+}
+
+/// Solve 3x3 inverse homography `dst -> src` from 4 source->dest point pairs via Gaussian elimination.
+fn solve_homography(src: [[f64; 2]; 4], dst: [[f64; 2]; 4]) -> Option<[f64; 9]> {
+    let mut a = [[0.0f64; 9]; 8];
+    for i in 0..4 {
+        let [dx, dy] = dst[i];
+        let [sx, sy] = src[i];
+        a[i * 2] = [dx, dy, 1.0, 0.0, 0.0, 0.0, -sx * dx, -sx * dy, sx];
+        a[i * 2 + 1] = [0.0, 0.0, 0.0, dx, dy, 1.0, -sy * dx, -sy * dy, sy];
+    }
+    for col in 0..8 {
+        let mut piv = col;
+        for r in col + 1..8 {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][col].abs() < 1e-10 {
+            return None;
+        }
+        a.swap(col, piv);
+        let inv = 1.0 / a[col][col];
+        for c in col..9 {
+            a[col][c] *= inv;
+        }
+        for r in 0..8 {
+            if r != col && a[r][col].abs() > 1e-12 {
+                let f = a[r][col];
+                for c in col..9 {
+                    a[r][c] -= f * a[col][c];
+                }
+            }
+        }
+    }
+    Some([a[0][8], a[1][8], a[2][8], a[3][8], a[4][8], a[5][8], a[6][8], a[7][8], 1.0])
+}
+
+fn perspective_warp(img: &mut Image, inv_h: &[f64; 9]) {
+    let (w, h) = (img.w, img.h);
+    let src = img.clone();
+    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let py = y as f64 + 0.5;
+        for x in 0..w {
+            let px = x as f64 + 0.5;
+            let denom = inv_h[6] * px + inv_h[7] * py + inv_h[8];
+            if denom.abs() < 1e-9 {
+                row[x * 4..x * 4 + 4].fill(0.0);
+                continue;
+            }
+            let sx = (inv_h[0] * px + inv_h[1] * py + inv_h[2]) / denom;
+            let sy = (inv_h[3] * px + inv_h[4] * py + inv_h[5]) / denom;
+            if sx < -1.0 || sy < -1.0 || sx > w as f64 + 1.0 || sy > h as f64 + 1.0 {
+                row[x * 4..x * 4 + 4].fill(0.0);
+            } else {
+                let c = src.sample_bilinear(sx as f32, sy as f32);
+                row[x * 4..x * 4 + 4].copy_from_slice(&c);
+            }
+        }
+    });
+}
+
+fn mesh_warp_4x4(img: &mut Image, inv_global: &Affine, residual_layer: &[[f64; 2]; 16]) {
+    let (w, h) = (img.w, img.h);
+    let (wf, hf) = ((w as f64).max(1.0), (h as f64).max(1.0));
+    let src = img.clone();
+    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let py = y as f64 + 0.5;
+        let gy = (py / hf * 3.0).clamp(0.0, 3.0);
+        let iy = (gy.floor() as usize).min(2);
+        let ty = gy - iy as f64;
+        for x in 0..w {
+            let px = x as f64 + 0.5;
+            let gx = (px / wf * 3.0).clamp(0.0, 3.0);
+            let ix = (gx.floor() as usize).min(2);
+            let tx = gx - ix as f64;
+            let c00 = residual_layer[iy * 4 + ix];
+            let c10 = residual_layer[iy * 4 + ix + 1];
+            let c01 = residual_layer[(iy + 1) * 4 + ix];
+            let c11 = residual_layer[(iy + 1) * 4 + ix + 1];
+            let rx = (c00[0] * (1.0 - tx) + c10[0] * tx) * (1.0 - ty) + (c01[0] * (1.0 - tx) + c11[0] * tx) * ty;
+            let ry = (c00[1] * (1.0 - tx) + c10[1] * tx) * (1.0 - ty) + (c01[1] * (1.0 - tx) + c11[1] * tx) * ty;
+            let q = inv_global.apply(Vec2::new(px - rx, py - ry));
+            if q.x < -1.0 || q.y < -1.0 || q.x > wf + 1.0 || q.y > hf + 1.0 {
+                row[x * 4..x * 4 + 4].fill(0.0);
+            } else {
+                let c = src.sample_bilinear(q.x as f32, q.y as f32);
+                row[x * 4..x * 4 + 4].copy_from_slice(&c);
+            }
+        }
+    });
+}
+
 /// Warp Stabilizer: see the module docs.
 pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let Some(env) = cx.env else { return };
-    let method = if chv(e, "method") == 0 { TrackMethod::Position } else { TrackMethod::PositionScaleRotation };
-    let Some(path) = stabilizer_path(env, cx.seconds, method, bv(e, "detailed")) else { return };
+    let mode = StabilizeMode::from_choice(chv(e, "method"));
+    let detailed = bv(e, "detailed");
+    if let Some(filmcraft_project::ParamValue::Text(raw)) = e.param("stabilizer_cache").map(|p| &p.value)
+        && !raw.is_empty()
+        && let Some(restored) = deserialize_stabilizer_path(raw)
+    {
+        install_stabilizer_path(env.clip_key(), mode, detailed, restored);
+    }
+    let Some(path) = analyze_stabilizer_with_progress(env, cx.seconds, mode, detailed, |_| {}, filmcraft_media::cancel::cancelled) else {
+        return;
+    };
     let n = path.steps.len() + 1;
     let k = ((cx.seconds * path.fps).round().max(0.0) as usize).min(n - 1);
     let smooth = fv(e, "smoothness", cx) as f64 / 100.0 * path.fps;
     let crop_less = fv(e, "crop_less", cx) as f64 / 100.0;
-    let corrected = corrected(&path, smooth * (0.5 + crop_less), chv(e, "result") == 1, bv(e, "preserve_scale"));
+    let no_motion = chv(e, "result") == 1;
+    let smooth_frames = smooth * (0.5 + crop_less);
+    let corrected = corrected(&path, smooth_frames, no_motion, bv(e, "preserve_scale"));
     let corr = &corrected.corr;
     let framing = chv(e, "framing");
     let (aw, ah) = (path.w as f64, path.h as f64);
@@ -507,7 +791,36 @@ pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let z = Affine::translate(lw / 2.0, lh / 2.0).then_apply(&Affine::scale(zoom, zoom)).then_apply(&Affine::translate(-lw / 2.0, -lh / 2.0));
     let m = z.then_apply(&to_layer).then_apply(&corr[k]).then_apply(&from_layer);
     let src = img.clone();
-    affine_warp(img, &m);
+    match mode {
+        StabilizeMode::Perspective if path.mesh_steps.is_some() => {
+            let res = smoothed_mesh_corr(&path, k, smooth_frames, no_motion);
+            let corner_idx = [0usize, 3, 12, 15];
+            let src_pts = [[0.0, 0.0], [lw, 0.0], [0.0, lh], [lw, lh]];
+            let mut dst_pts = [[0.0; 2]; 4];
+            for (i, &ci) in corner_idx.iter().enumerate() {
+                let p = m.apply(Vec2::new(src_pts[i][0], src_pts[i][1]));
+                dst_pts[i] = [p.x + res[ci][0] * s, p.y + res[ci][1] * s];
+            }
+            if let Some(inv_h) = solve_homography(src_pts, dst_pts) {
+                perspective_warp(img, &inv_h);
+            } else {
+                affine_warp(img, &m);
+            }
+        }
+        StabilizeMode::SubspaceWarp if path.mesh_steps.is_some() => {
+            let res = smoothed_mesh_corr(&path, k, smooth_frames, no_motion);
+            let mut res_layer = [[0.0; 2]; 16];
+            for i in 0..16 {
+                res_layer[i] = [res[i][0] * s, res[i][1] * s];
+            }
+            if let Some(inv) = m.inverse() {
+                mesh_warp_4x4(img, &inv, &res_layer);
+            } else {
+                affine_warp(img, &m);
+            }
+        }
+        _ => affine_warp(img, &m),
+    }
     match framing {
         1 => {
             // crop to the area every frame covers

@@ -1,11 +1,68 @@
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
 use filmcraft_project::{EffectInstance, ParamValue};
+use filmcraft_time::Tick;
 use wgpu::util::DeviceExt;
 
 pub(crate) struct PushStage {
     pipeline: wgpu::RenderPipeline,
 }
 
+fn param_value(effect: &EffectInstance, id: &str) -> Option<ParamValue> {
+    effect.param(id).map(|p| p.value.clone()).or_else(|| effect.def().and_then(|d| d.param(id)).map(|p| p.default.clone()))
+}
+
+fn param_num(effect: &EffectInstance, id: &str) -> f32 {
+    let v = effect.f64_at(id, Tick::ZERO) as f32;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn param_choice(effect: &EffectInstance, id: &str) -> u32 {
+    match param_value(effect, id) {
+        Some(ParamValue::Choice(c)) => c,
+        _ => 0,
+    }
+}
+
+fn param_color(effect: &EffectInstance, id: &str) -> [f32; 4] {
+    let c = match param_value(effect, id) {
+        Some(ParamValue::Color(c)) => c,
+        _ => [1.0; 4],
+    };
+    let l = |v: f32| filmcraft_color::srgb_to_linear(v.clamp(0.0, 1.0));
+    [l(c[0]), l(c[1]), l(c[2]), 1.0]
+}
+
+fn param_center(effect: &EffectInstance, wf: f32, hf: f32, scale: f32) -> (f32, f32) {
+    let v = match param_value(effect, "center") {
+        Some(ParamValue::Vec2(v)) => v,
+        _ => filmcraft_geom::Vec2::new(f64::NAN, f64::NAN),
+    };
+    let x = if v.x.is_finite() { v.x as f32 * scale } else { wf / 2.0 };
+    let y = if v.y.is_finite() { v.y as f32 * scale } else { hf / 2.0 };
+    (x, y)
+}
+
+fn field_range(w: f32, h: f32, field: &dyn Fn(f32, f32) -> f32) -> (f32, f32) {
+    let n = 48;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for j in 0..=n {
+        for i in 0..=n {
+            let v = field(w * i as f32 / n as f32, h * j as f32 / n as f32);
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+    }
+    if lo.is_finite() { (lo, hi) } else { (0.0, 1.0) }
+}
+
 impl PushStage {
+    pub fn supports(id: &str) -> bool {
+        filmcraft_render::transitions::gpu_supports(id)
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("push"),
@@ -34,6 +91,7 @@ impl PushStage {
         Self { pipeline }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -42,16 +100,173 @@ impl PushStage {
         size: (u32, u32),
         effect: &EffectInstance,
         progress: f32,
+        scale: f32,
     ) {
-        let value = effect.param("direction").map(|p| p.value.clone()).or_else(|| effect.def().and_then(|d| d.param("direction")).map(|p| p.default.clone()));
-        let direction = match value {
-            Some(ParamValue::Choice(v)) => v,
+        let wf = size.0 as f32;
+        let hf = size.1 as f32;
+        let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let direction = param_choice(effect, "direction");
+        let blur = param_num(effect, "motion_blur");
+        let blur = (blur / 100.0).clamp(0.0, 1.0);
+
+        let kind = match effect.effect.as_str() {
+            "slide" => 1u32,
+            "linear_wipe" | "soft_wipe" => 2,
+            "clock_wipe" => 3,
+            "radial_wipe" => 4,
+            "iris_round" => 5,
+            "iris_box" => 6,
+            "iris_diamond" => 7,
+            "iris_cross" => 8,
+            "barn_doors" => 9,
+            "inset" => 10,
+            "cross_zoom" => 11,
+            "page_peel" => 12,
+            "cube_spin" => 13,
             _ => 0,
         };
-        let blur = effect.f64_at("motion_blur", Default::default()) as f32;
-        let blur = if blur.is_finite() { (blur / 100.0).clamp(0.0, 1.0) } else { 0.0 };
-        let progress = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
-        let values = [size.0 as f32, size.1 as f32, progress, blur, direction as f32, 0.0, 0.0, 0.0];
+
+        let mut thr = 0.0f32;
+        let mut s = 0.0f32;
+        let mut border = 0.0f32;
+        let mut param0 = 0.0f32;
+        let mut param1 = 0.0f32;
+        let mut param2 = 0.0f32;
+        let mut border_color = [0.0f32; 4];
+
+        if (2..=10).contains(&kind) {
+            let aa = [0.5, 1.0, 1.75, 2.5][param_choice(effect, "antialias").min(3) as usize] * scale.clamp(0.25, 1.0);
+            let feather = param_num(effect, "feather").max(0.0) * scale;
+            border = param_num(effect, "border_width").max(0.0) * scale;
+            border_color = param_color(effect, "border_color");
+            s = (feather + aa) * 0.5;
+            let margin = border + feather + 2.0 * aa + 1.0;
+            let (cx, cy) = param_center(effect, wf, hf, scale);
+            let asp = wf / hf.max(1.0);
+            let avg_scale = (wf + hf) * 0.5;
+
+            let (lo, hi) = match kind {
+                2 => {
+                    let r = param_num(effect, "angle").to_radians();
+                    let (dx, dy) = (r.sin(), -r.cos());
+                    param0 = dx;
+                    param1 = dy;
+                    field_range(wf, hf, &|x, y| x * dx + y * dy)
+                }
+                3 => {
+                    let start = param_num(effect, "start").to_radians();
+                    param0 = cx;
+                    param1 = cy;
+                    param2 = start;
+                    field_range(wf, hf, &|x, y| ((x - cx).atan2(-(y - cy)) - start).rem_euclid(TAU) / TAU * avg_scale)
+                }
+                4 => {
+                    let (ox, oy, a0) = match param_choice(effect, "corner") {
+                        1 => (wf, 0.0, FRAC_PI_2),
+                        2 => (wf, hf, PI),
+                        3 => (0.0, hf, -FRAC_PI_2),
+                        _ => (0.0, 0.0, 0.0),
+                    };
+                    param0 = ox;
+                    param1 = oy;
+                    param2 = a0;
+                    field_range(wf, hf, &|x, y| {
+                        let a = ((y - oy).atan2(x - ox) - a0).rem_euclid(TAU);
+                        let a = if a > PI * 1.5 { 0.0 } else { a.min(FRAC_PI_2) };
+                        a / FRAC_PI_2 * avg_scale
+                    })
+                }
+                5 => {
+                    param0 = cx;
+                    param1 = cy;
+                    field_range(wf, hf, &|x, y| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt())
+                }
+                6 => {
+                    param0 = cx;
+                    param1 = cy;
+                    param2 = asp;
+                    field_range(wf, hf, &|x, y| (x - cx).abs().max((y - cy).abs() * asp))
+                }
+                7 => {
+                    param0 = cx;
+                    param1 = cy;
+                    param2 = asp;
+                    field_range(wf, hf, &|x, y| (x - cx).abs() + (y - cy).abs() * asp)
+                }
+                8 => {
+                    param0 = cx;
+                    param1 = cy;
+                    param2 = asp;
+                    field_range(wf, hf, &|x, y| {
+                        let (u, v) = ((x - cx).abs(), (y - cy).abs() * asp);
+                        (u / 0.3).max(v).min(u.max(v / 0.3))
+                    })
+                }
+                9 => {
+                    let vertical = param_choice(effect, "orientation") == 1;
+                    param0 = cx;
+                    param1 = cy;
+                    param2 = if vertical { -1.0 } else { asp };
+                    field_range(wf, hf, &|x, y| if vertical { (x - cx).abs() } else { (y - cy).abs() * asp })
+                }
+                _ => {
+                    let (ox, oy) = match param_choice(effect, "corner") {
+                        1 => (wf, 0.0),
+                        2 => (wf, hf),
+                        3 => (0.0, hf),
+                        _ => (0.0, 0.0),
+                    };
+                    param0 = ox;
+                    param1 = oy;
+                    param2 = asp;
+                    field_range(wf, hf, &|x, y| (x - ox).abs().max((y - oy).abs() * asp))
+                }
+            };
+            let m = margin + (hi - lo) * 0.01;
+            thr = lo - m + p * (hi - lo + 2.0 * m);
+        } else if kind == 11 {
+            let (cx, cy) = param_center(effect, wf, hf, scale);
+            let st = param_num(effect, "strength") / 100.0;
+            param0 = cx;
+            param1 = cy;
+            param2 = st;
+        } else if kind == 12 {
+            let r = (param_num(effect, "radius") * scale).max(1.0);
+            let shadow = match param_value(effect, "shadow") {
+                Some(ParamValue::Bool(b)) => b,
+                _ => true,
+            };
+            let (ox, oy) = match param_choice(effect, "corner") {
+                0 => (0.0, 0.0),
+                1 => (wf, 0.0),
+                3 => (0.0, hf),
+                _ => (wf, hf),
+            };
+            param0 = ox;
+            param1 = oy;
+            param2 = r;
+            thr = if shadow { 1.0 } else { 0.0 };
+        }
+
+        let values = [
+            wf,
+            hf,
+            p,
+            blur,
+            direction as f32,
+            kind as f32,
+            thr,
+            s,
+            border,
+            param0,
+            param1,
+            param2,
+            border_color[0],
+            border_color[1],
+            border_color[2],
+            border_color[3],
+        ];
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("push-params"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM });

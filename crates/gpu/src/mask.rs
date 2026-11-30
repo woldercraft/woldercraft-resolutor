@@ -8,6 +8,9 @@ pub struct GpuMask {
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
+    tex_pipeline: wgpu::ComputePipeline,
+    tex_bgl0: wgpu::BindGroupLayout,
+    tex_bgl1: wgpu::BindGroupLayout,
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -55,7 +58,104 @@ impl GpuMask {
             compilation_options: Default::default(),
             cache: None,
         });
-        GpuMask { device: device.clone(), queue: queue.clone(), pipeline, bgl }
+        let tex_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mask-tex-0"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                storage(1, true),
+                storage(2, true),
+            ],
+        });
+        let tex_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mask-tex-1"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            }],
+        });
+        let tex_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mask-tex"),
+            bind_group_layouts: &[Some(&tex_bgl0), Some(&tex_bgl1)],
+            immediate_size: 0,
+        });
+        let tex_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("mask-tex"),
+            layout: Some(&tex_pl),
+            module: &shader,
+            entry_point: Some("main_tex"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        GpuMask { device: device.clone(), queue: queue.clone(), pipeline, bgl, tex_pipeline, tex_bgl0, tex_bgl1 }
+    }
+
+    /// Rasterize `masks` directly into an `Rgba32Float` storage texture on the GPU.
+    pub(crate) fn render_to_texture(&self, masks: &[FlatMask], w: u32, h: u32, target: &wgpu::TextureView) -> bool {
+        use wgpu::util::DeviceExt;
+        let active: Vec<&FlatMask> = masks.iter().filter(|m| m.mode.index() != 0).collect();
+        if active.is_empty() || w == 0 || h == 0 {
+            return false;
+        }
+        let mut params = Vec::with_capacity(16);
+        for v in [w, h, active.len() as u32, 0u32] {
+            params.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut infos = Vec::new();
+        let mut pts: Vec<f32> = Vec::new();
+        for m in &active {
+            let start = (pts.len() / 2) as u32;
+            pts.extend(m.pts.iter().flatten());
+            let flags = u32::from(m.inverted) | (u32::from(m.kind == filmcraft_project::MaskKind::Gradient) << 1);
+            for v in [start, m.pts.len() as u32, m.mode.index(), flags] {
+                infos.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [m.feather, m.expansion, m.opacity, m.feather_balance] {
+                infos.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if pts.is_empty() {
+            pts.extend([0.0, 0.0]);
+        }
+        let d = &self.device;
+        let init = |label: &str, contents: &[u8], usage| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let ub = init("mask-tex-params", &params, wgpu::BufferUsages::UNIFORM);
+        let mb = init("mask-tex-infos", &infos, wgpu::BufferUsages::STORAGE);
+        let pb = init("mask-tex-pts", &f32_bytes(&pts), wgpu::BufferUsages::STORAGE);
+        let bg0 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask-tex-0"),
+            layout: &self.tex_bgl0,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: mb.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: pb.as_entire_binding() },
+            ],
+        });
+        let bg1 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask-tex-1"),
+            layout: &self.tex_bgl1,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(target) }],
+        });
+        let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mask-tex") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mask-tex"), timestamp_writes: None });
+            pass.set_pipeline(&self.tex_pipeline);
+            pass.set_bind_group(0, &bg0, &[]);
+            pass.set_bind_group(1, &bg1, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.queue.submit([enc.finish()]);
+        true
     }
 
     /// Combined coverage of `masks` over `w`×`h` pixels (`None` without active masks).

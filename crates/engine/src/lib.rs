@@ -293,6 +293,8 @@ pub struct EffectSel {
     pub clip: ClipId,
     pub effect: String,
     pub instance: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfx_node: Option<u64>,
 }
 
 impl EffectSel {
@@ -300,12 +302,39 @@ impl EffectSel {
     pub fn of(clip: ClipId, effects: &[filmcraft_project::EffectInstance], index: usize) -> Option<Self> {
         let id = &effects.get(index)?.effect;
         let instance = effects.iter().take(index).filter(|e| &e.effect == id).count();
-        Some(Self { clip, effect: id.clone(), instance })
+        Some(Self { clip, effect: id.clone(), instance, vfx_node: None })
+    }
+
+    pub fn with_vfx_node(mut self, node_id: u64) -> Self {
+        self.vfx_node = Some(node_id);
+        self
     }
 
     /// Where the selected effect is in the clip's `effects`.
     pub fn index(&self, effects: &[filmcraft_project::EffectInstance]) -> Option<usize> {
         effects.iter().enumerate().filter(|(_, e)| e.effect == self.effect).nth(self.instance).map(|(i, _)| i)
+    }
+
+    /// Resolve the selected effect index on `item`, preferring `vfx_node` when `item.vfx_graph` is present.
+    pub fn resolve_index(&self, item: &filmcraft_project::TrackItem) -> Option<usize> {
+        if let Some(nid) = self.vfx_node
+            && let Some(vg) = item.vfx_graph.as_ref()
+            && let Some(resolved) = vg.resolve_effect(filmcraft_project::VfxNodeId(nid))
+        {
+            let mut ord = 0usize;
+            for id in vg.topo_order().unwrap_or_else(|| vg.nodes.iter().map(|n| n.id).collect()) {
+                if id.0 == nid {
+                    break;
+                }
+                if vg.resolve_effect(id).is_some_and(|e| e.effect == resolved.effect) {
+                    ord += 1;
+                }
+            }
+            if let Some((i, _)) = item.effects.iter().enumerate().filter(|(_, e)| e.effect == resolved.effect).nth(ord) {
+                return Some(i);
+            }
+        }
+        self.index(&item.effects)
     }
 }
 

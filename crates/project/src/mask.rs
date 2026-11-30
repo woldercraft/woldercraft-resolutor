@@ -436,7 +436,7 @@ pub struct Mask {
 }
 
 /// Mask parameter ids (keyframe commands address them with `"mask": n`).
-pub const MASK_PARAMS: [&str; 4] = ["path", "feather", "opacity", "expansion"];
+pub const MASK_PARAMS: [&str; 5] = ["path", "feather", "opacity", "expansion", "corner_radius"];
 
 impl Mask {
     pub fn new(name: impl Into<String>, path: MaskPath) -> Self {

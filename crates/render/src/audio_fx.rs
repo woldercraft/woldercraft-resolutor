@@ -312,8 +312,46 @@ struct Chain {
 
 type Key = (u64, u64, u32, usize);
 
-fn cache() -> &'static Mutex<HashMap<Key, Vec<Chain>>> {
-    static C: OnceLock<Mutex<HashMap<Key, Vec<Chain>>>> = OnceLock::new();
+struct ChainEntry {
+    chains: Vec<Chain>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ChainCache {
+    map: HashMap<Key, ChainEntry>,
+    tick: u64,
+}
+
+impl ChainCache {
+    fn take(&mut self, key: Key, a0: i64) -> Option<Chain> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let entry = self.map.get_mut(&key)?;
+        entry.last_used = now;
+        entry.chains.iter().position(|ch| ch.next_out == a0).map(|i| entry.chains.swap_remove(i))
+    }
+
+    fn put(&mut self, key: Key, chain: Chain) {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let entry = self.map.entry(key).or_insert_with(|| ChainEntry { chains: Vec::new(), last_used: now });
+        entry.last_used = now;
+        entry.chains.push(chain);
+        if entry.chains.len() > 4 {
+            entry.chains.remove(0);
+        }
+        while self.map.len() > 256 {
+            let Some(oldest) = self.map.iter().filter(|(k, _)| **k != key).min_by_key(|(_, v)| v.last_used).map(|(k, _)| *k) else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+}
+
+fn cache() -> &'static Mutex<ChainCache> {
+    static C: OnceLock<Mutex<ChainCache>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -359,7 +397,7 @@ pub fn process(item: &TrackItem, a0: i64, n: usize, sr: u32, read: &dyn Fn(i64, 
     let key = (item.id.0, structure_hash(item), sr, width);
     let taken = {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-        c.get_mut(&key).and_then(|v| v.iter().position(|ch| ch.next_out == a0).map(|i| v.swap_remove(i)))
+        c.take(key, a0)
     };
     let (mut chain, mut input, skip) = match taken {
         Some(chain) => {
@@ -388,14 +426,7 @@ pub fn process(item: &TrackItem, a0: i64, n: usize, sr: u32, read: &dyn Fn(i64, 
     chain.next_out = a0 + n as i64;
     let out: Vec<Vec<f32>> = input.iter().map(|c| c[skip..].to_vec()).collect();
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    let v = c.entry(key).or_default();
-    v.push(chain);
-    if v.len() > 4 {
-        v.remove(0);
-    }
-    if c.len() > 256 {
-        c.clear();
-    }
+    c.put(key, chain);
     out
 }
 
@@ -481,5 +512,23 @@ mod tests {
         }
         assert!(resp("hp_on", Bool(true), Some(("hp_freq", Float(10000.0)))) < -20.0);
         assert!(resp("lp_on", Bool(true), Some(("lp_freq", Float(100.0)))) < -20.0);
+    }
+
+    #[test]
+    fn chain_cache_evicts_lru_instead_of_clearing_all() {
+        let mut cache = ChainCache::default();
+        let make_chain = |next_out| Chain { fx: Vec::new(), latency: 0, next_out };
+        for id in 0..256u64 {
+            cache.put((id, 1, 48_000, 2), make_chain(1024));
+        }
+        // Touch key 0 so it becomes most recently used; key 1 is now the oldest.
+        assert!(cache.take((0, 1, 48_000, 2), 1024).is_some());
+        cache.put((0, 1, 48_000, 2), make_chain(2048));
+        // Inserting key 256 should evict only key 1, keeping key 0 and key 256.
+        cache.put((256, 1, 48_000, 2), make_chain(1024));
+        assert_eq!(cache.map.len(), 256);
+        assert!(!cache.map.contains_key(&(1, 1, 48_000, 2)));
+        assert!(cache.take((0, 1, 48_000, 2), 2048).is_some());
+        assert!(cache.take((256, 1, 48_000, 2), 1024).is_some());
     }
 }

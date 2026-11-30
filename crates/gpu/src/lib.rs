@@ -130,6 +130,8 @@ pub struct GpuCompositor {
     layer_bgl: wgpu::BindGroupLayout,
     blend_bgl: wgpu::BindGroupLayout,
     final_bgl: wgpu::BindGroupLayout,
+    final_color_buf: wgpu::Buffer,
+    final_color_custom: bool,
     accum: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
     accum_gen: u64,
     final_bg: Option<(wgpu::BindGroup, u64)>,
@@ -378,7 +380,7 @@ pub fn prepare(plan: &FramePlan) -> PreparedPlan {
                 .flat_map(|s| match s {
                     PlanStep::Layers(layers) => vec![prepare_layers(layers)],
                     PlanStep::Transition { inputs, .. } => inputs.iter().map(|ls| prepare_layers(ls)).collect(),
-                    PlanStep::Adjust { .. } => Vec::new(),
+                    PlanStep::Adjust { .. } | PlanStep::Display(_) => Vec::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -433,8 +435,23 @@ impl GpuCompositor {
         });
         let final_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("final"),
-            entries: &[wgpu::BindGroupLayoutEntry { binding: 0, ..tex_entry(0) }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, ..tex_entry(0) },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
         });
+        let final_color_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("final-color"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&final_color_buf, 0, &[0u8; 64]);
         let pl =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layer"), bind_group_layouts: &[Some(&layer_bgl)], immediate_size: 0 });
         let layer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -529,7 +546,7 @@ impl GpuCompositor {
         let fx = fx::FxStage::supported(device)
             .then(|| {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let stage = fx::FxStage::new(device, &shader, &layer_bgl);
+                let stage = fx::FxStage::new(device, queue, &shader, &layer_bgl);
                 match poll_now(scope.pop()) {
                     Some(None) => Some(stage),
                     Some(Some(e)) => {
@@ -550,6 +567,8 @@ impl GpuCompositor {
             layer_bgl,
             blend_bgl,
             final_bgl,
+            final_color_buf,
+            final_color_custom: false,
             accum: None,
             accum_gen: 0,
             final_bg: None,
@@ -1073,7 +1092,10 @@ impl GpuCompositor {
         let final_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scope-now"),
             layout: &self.final_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(accum_view) }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(accum_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: self.final_color_buf.as_entire_binding() },
+            ],
         });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-scope-now") });
         self.pending_scope_tag = Some(tag);
@@ -1186,6 +1208,10 @@ impl GpuCompositor {
     fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {
         if let FramePlan::Composite { width, height, steps } = plan {
             return self.composite_steps(*width, *height, steps, prep, resolve);
+        }
+        if self.final_color_custom {
+            self.queue.write_buffer(&self.final_color_buf, 0, &[0u8; 64]);
+            self.final_color_custom = false;
         }
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite") });
         let res = self.record_plan(&mut enc, plan, prep, clear, resolve);
@@ -1361,7 +1387,10 @@ impl GpuCompositor {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("final"),
                 layout: &self.final_bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&accum_view) }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&accum_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.final_color_buf.as_entire_binding() },
+                ],
             });
             self.final_bg = Some((bg, self.accum_gen));
         }
@@ -1446,7 +1475,7 @@ impl GpuCompositor {
             let plan = FramePlan::Composite { width, height, steps: steps.to_vec() };
             c.composite_prepared(&FramePlan::Image(filmcraft_render::plan::execute_cpu(&plan)), None)
         };
-        if steps.iter().any(|s| matches!(s, PlanStep::Transition { effect, .. } if effect.effect != "push")) {
+        if steps.iter().any(|s| matches!(s, PlanStep::Transition { effect, .. } if !transition::PushStage::supports(&effect.effect))) {
             self.cpu_transitions += 1;
             return cpu(self);
         }
@@ -1474,7 +1503,7 @@ impl GpuCompositor {
                     let p = children.as_mut().and_then(Iterator::next);
                     self.record_plan(&mut enc, &FramePlan::Layers { width, height, layers: layers.clone() }, p, false, false);
                 }
-                PlanStep::Transition { inputs, effect, progress, .. } => {
+                PlanStep::Transition { inputs, effect, progress, scale } => {
                     let mut views = [self.dummy.clone(), self.dummy.clone()];
                     for (index, layers) in inputs.iter().enumerate() {
                         let p = children.as_mut().and_then(Iterator::next);
@@ -1487,12 +1516,12 @@ impl GpuCompositor {
                         views[index] = view;
                     }
                     self.queue.submit([enc.finish()]);
-                    self.transition.draw((&self.device, &self.queue), &canvas, [&views[0], &views[1]], dims, effect, *progress);
+                    self.transition.draw((&self.device, &self.queue), &canvas, [&views[0], &views[1]], dims, effect, *progress, *scale);
                     enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-steps") });
                     transitions += 1;
                 }
-                PlanStep::Adjust { ops } => {
-                    if self.adjust(&mut enc, &canvas, dims, ops).is_none() {
+                PlanStep::Adjust { ops, opacity, blend, mask } => {
+                    if self.adjust(&mut enc, &canvas, dims, ops, *opacity, *blend, mask.as_ref()).is_none() {
                         if let Some(f) = self.fx.as_mut() {
                             f.end_frame();
                         }
@@ -1501,7 +1530,22 @@ impl GpuCompositor {
                     }
                     adjustments += 1;
                 }
+                PlanStep::Display(_) => {}
             }
+        }
+        let display_pipe = steps.iter().rev().find_map(|s| match s {
+            PlanStep::Display(p) => Some(p),
+            _ => None,
+        });
+        if let Some(pipe) = display_pipe.filter(|p| !p.is_plain() && !filmcraft_render::colorman::display_is_identity(p)) {
+            let o = filmcraft_render::colorman::display_transform(pipe);
+            let floats = o.gpu_uniform();
+            let bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.queue.write_buffer(&self.final_color_buf, 0, &bytes);
+            self.final_color_custom = true;
+        } else if self.final_color_custom {
+            self.queue.write_buffer(&self.final_color_buf, 0, &[0u8; 64]);
+            self.final_color_custom = false;
         }
         self.gpu_transitions += transitions;
         self.gpu_adjustments += adjustments;
@@ -1524,7 +1568,33 @@ impl GpuCompositor {
     /// into the effect stage's working image as a linear premultiplied RGBA source, the effects
     /// run there, and the result replaces the accumulator. None when the stage can't run them
     /// (nothing is drawn then).
-    fn adjust(&mut self, enc: &mut wgpu::CommandEncoder, canvas: &wgpu::TextureView, (w, h): (u32, u32), ops: &[filmcraft_render::gpufx::FxOp]) -> Option<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn adjust(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        canvas: &wgpu::TextureView,
+        (w, h): (u32, u32),
+        ops: &[filmcraft_render::gpufx::FxOp],
+        opacity: f32,
+        blend: Blend,
+        mask: Option<&filmcraft_render::gpufx::MaskCoverage>,
+    ) -> Option<()> {
+        if blend == Blend::Normal && (ops.is_empty() || opacity <= 1e-6) {
+            return Some(());
+        }
+        let eff_ops: Vec<filmcraft_render::gpufx::FxOp> = if blend == Blend::Normal {
+            if opacity < 1.0 - 1e-6 || mask.is_some() {
+                vec![filmcraft_render::gpufx::FxOp::AdjustMix { inner: ops.to_vec(), opacity, mask: mask.cloned() }]
+            } else {
+                ops.to_vec()
+            }
+        } else {
+            let mut v = ops.to_vec();
+            if let Some(m) = mask {
+                v.push(filmcraft_render::gpufx::FxOp::OpacityMask(m.clone()));
+            }
+            v
+        };
         let rgba = SrcInfo {
             kind: 1,
             code_scale: 1.0,
@@ -1536,43 +1606,80 @@ impl GpuCompositor {
             input: None,
         };
         let identity = filmcraft_geom::Affine::IDENTITY;
-        let mut su = Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h));
-        // (the effect source draw's integer decimation: the canvas is the working image)
-        su[26] = 1.0;
-        let sbuf = self.uniform_buffer(&su);
-        let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adjust-source"),
-            layout: &self.layer_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: sbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(canvas) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-            ],
-        });
-        let lfx = filmcraft_render::plan::LayerFx { size: (w, h), decimation: 1, turns: 0, ops: ops.to_vec() };
-        let job = self.fx.as_mut()?.job(&self.device, &self.queue, &lfx, sbg, &self.dummy)?;
-        let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h)));
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adjust-result"),
-            layout: &self.layer_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&job.result) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-            ],
-        });
-        self.fx.as_ref()?.record(enc, &job);
-        {
+        let job = if eff_ops.is_empty() {
+            None
+        } else {
+            let mut su = Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h));
+            // (the effect source draw's integer decimation: the canvas is the working image)
+            su[26] = 1.0;
+            let sbuf = self.uniform_buffer(&su);
+            let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("adjust-source"),
+                layout: &self.layer_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(canvas) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                ],
+            });
+            let lfx = filmcraft_render::plan::LayerFx { size: (w, h), decimation: 1, turns: 0, ops: eff_ops };
+            Some(self.fx.as_mut()?.job(&self.device, &self.queue, &lfx, sbg, &self.dummy)?)
+        };
+
+        if blend == Blend::Normal {
+            let job = job?;
+            let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h)));
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("adjust-result"),
+                layout: &self.layer_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&job.result) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                ],
+            });
+            self.fx.as_ref()?.record(enc, &job);
             // cleared, then drawn "over" nothing: the adjusted picture replaces the canvas
             let mut pass = accum_pass(enc, canvas, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
             pass.set_pipeline(&self.layer_pipeline);
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..6, 0..1);
+            return Some(());
         }
+
+        if let Some(job) = &job {
+            self.fx.as_ref()?.record(enc, job);
+        }
+        Self::target(&self.device, &mut self.backdrop, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_DST);
+        let accum_tex = self.accum.as_ref()?.0.clone();
+        let (backdrop_tex, backdrop_view) = self.backdrop.as_ref().map(|b| (b.0.clone(), b.1.clone()))?;
+        enc.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo { texture: &accum_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: &backdrop_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let src_view = job.as_ref().map_or(&backdrop_view, |j| &j.result);
+        let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, opacity, blend, (w, h)));
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("adjust-blend"),
+            layout: &self.blend_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&backdrop_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+            ],
+        });
+        let mut pass = accum_pass(enc, canvas, wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.blend_pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..6, 0..1);
         Some(())
     }
 

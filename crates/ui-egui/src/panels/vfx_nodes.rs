@@ -211,7 +211,7 @@ fn select_vfx_node(app: &mut FilmcraftApp, clip_id: ClipId, node: &VfxNode, grap
         for (idx, e) in it.effects.iter().enumerate() {
             if e.effect == resolved.effect {
                 if seen == ord {
-                    app.session.state.selected_effect = EffectSel::of(clip_id, &it.effects, idx);
+                    app.session.state.selected_effect = EffectSel::of(clip_id, &it.effects, idx).map(|sel| sel.with_vfx_node(node.id.0));
                     return;
                 }
                 seen += 1;

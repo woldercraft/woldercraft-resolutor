@@ -96,7 +96,11 @@ fn fingerprint_image(img: &Image, cx: &FxCtx) -> u64 {
     img.px.len().hash(&mut h);
     cx.t.0.hash(&mut h);
     cx.px_scale.to_bits().hash(&mut h);
-    let step = (img.px.len() / 64).max(1);
+    (cx.working as u8).hash(&mut h);
+    if let Some(env) = cx.env {
+        env.clip_key().hash(&mut h);
+    }
+    let step = if img.px.len() <= 262_144 { 1 } else { (img.px.len() / 4096).max(1) };
     for idx in (0..img.px.len()).step_by(step) {
         if let Some(v) = img.px.get(idx) {
             v.to_bits().hash(&mut h);
@@ -140,6 +144,16 @@ fn hash_param(p: &Param, t: Tick, h: &mut std::collections::hash_map::DefaultHas
             for [x, y] in pts {
                 x.to_bits().hash(h);
                 y.to_bits().hash(h);
+            }
+        }
+        ParamValue::Gradient(stops) => {
+            9u8.hash(h);
+            stops.len().hash(h);
+            for s in stops {
+                s.pos.to_bits().hash(h);
+                for c in s.color {
+                    c.to_bits().hash(h);
+                }
             }
         }
         ParamValue::Path(path) => {
@@ -217,7 +231,7 @@ fn has_effect_mask_edge(graph: &VfxGraph, node_id: VfxNodeId) -> bool {
     graph.edges.iter().any(|e| e.to == ep && e.to_slot == VfxInputSlot::EffectMask)
 }
 
-fn is_concat_transform(graph: &VfxGraph, node: &VfxNode, cx: &FxCtx) -> Option<EffectInstance> {
+pub(crate) fn is_concat_transform(graph: &VfxGraph, node: &VfxNode, cx: &FxCtx) -> Option<EffectInstance> {
     if !node.enabled || has_effect_mask_edge(graph, node.id) || !is_default_settings(&node.settings, cx.t) {
         return None;
     }
@@ -229,7 +243,7 @@ fn is_concat_transform(graph: &VfxGraph, node: &VfxNode, cx: &FxCtx) -> Option<E
     if shutter { None } else { Some(inst) }
 }
 
-fn transform_affine_and_opacity(fx: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> (Affine, f32) {
+pub(crate) fn transform_affine_and_opacity(fx: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> (Affine, f32) {
     let pt = |id: &str| -> Vec2 {
         let v = fx.param(id).map(|p| p.vec2_at(cx.t)).unwrap_or(Vec2::new(f64::NAN, f64::NAN));
         Vec2::new(if v.x.is_nan() { w as f64 / 2.0 } else { v.x * cx.px_scale as f64 }, if v.y.is_nan() { h as f64 / 2.0 } else { v.y * cx.px_scale as f64 })
@@ -543,7 +557,7 @@ impl<'a, 'cx> GraphEval<'a, 'cx> {
 }
 
 /// Composite premultiplied `fg` onto premultiplied `bg` in place using `blend_mode` and `operator`.
-fn composite_merge(bg: &mut Image, fg: &Image, blend_mode: LayerBlendMode, operator: MergeOperator) {
+pub(crate) fn composite_merge(bg: &mut Image, fg: &Image, blend_mode: LayerBlendMode, operator: MergeOperator) {
     let n = bg.px.len().min(fg.px.len());
     bg.px[..n].par_chunks_mut(4).zip(fg.px[..n].par_chunks(4)).for_each(|(b, f)| {
         let ad = b[3].clamp(0.0, 1.0);
@@ -569,8 +583,20 @@ fn composite_merge(bg: &mut Image, fg: &Image, blend_mode: LayerBlendMode, opera
 /// and `channels`) mixing between `base` (`Main` input) and `out`.
 fn apply_node_settings(base: &Image, out: &mut Image, settings: &VfxNodeSettings, mask_cov: Option<&[f32]>, t: Tick) {
     let blend = (settings.blend.f64_at(t) as f32).clamp(0.0, 1.0);
-    let ch = settings.channels;
-    let fast_identity = mask_cov.is_none() && (blend - 1.0).abs() <= 1e-5 && !settings.multiply_by_mask && ch == [true, true, true, true];
+    apply_node_settings_raw(base, out, blend, settings.channels, settings.invert_mask, settings.multiply_by_mask, mask_cov);
+}
+
+pub(crate) fn apply_node_settings_raw(
+    base: &Image,
+    out: &mut Image,
+    blend: f32,
+    ch: [bool; 4],
+    invert_mask: bool,
+    multiply_by_mask: bool,
+    mask_cov: Option<&[f32]>,
+) {
+    let blend = blend.clamp(0.0, 1.0);
+    let fast_identity = mask_cov.is_none() && (blend - 1.0).abs() <= 1e-5 && !multiply_by_mask && ch == [true, true, true, true];
     if fast_identity {
         return;
     }
@@ -579,12 +605,12 @@ fn apply_node_settings(base: &Image, out: &mut Image, settings: &VfxNodeSettings
         let m = match mask_cov {
             Some(cov) => {
                 let raw = cov.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0);
-                if settings.invert_mask { 1.0 - raw } else { raw }
+                if invert_mask { 1.0 - raw } else { raw }
             }
             None => 1.0,
         };
         let k = (blend * m).clamp(0.0, 1.0);
-        let mul = if settings.multiply_by_mask && mask_cov.is_some() { m } else { 1.0 };
+        let mul = if multiply_by_mask && mask_cov.is_some() { m } else { 1.0 };
         for c in 0..4 {
             if !ch[c] {
                 o[c] = b[c];
@@ -784,5 +810,15 @@ mod tests {
         apply_vfx_graph_cpu(&g, &mut img, &cx(), VfxEndpoint::MediaOut);
         // Net 0° rotation via concatenated matrix should preserve center pixel sharply!
         assert!((img.get(4, 4)[0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fingerprint_detects_localized_pixel_change() {
+        let mut a = Image::filled(128, 128, [0.2, 0.2, 0.2, 1.0]);
+        let mut b = a.clone();
+        // Change a single pixel that a coarse 64-sample stride would skip.
+        b.px[(17 * 128 + 31) * 4] = 0.9;
+        assert_ne!(fingerprint_image(&a, &cx()), fingerprint_image(&b, &cx()));
+        a.px[0] = 0.2;
     }
 }

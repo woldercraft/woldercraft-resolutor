@@ -387,7 +387,7 @@ struct EcPointDrag {
 /// selected EffectCraft VFX effect (`"ec.*"`).
 fn ec_point_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, reach: Rect, frame: (u32, u32), actions: &mut Vec<(String, Value)>) {
     let (sel, eff_name, to_screen, point_items) = {
-        let Some((sel, it, e, def)) = selected_effect(app).filter(|s| s.3.id.starts_with("ec.")) else {
+        let Some((sel, it, e, def)) = selected_effect(app).filter(|s| !s.3.intrinsic && !matches!(s.3.id, "motion" | "transform" | "corner_pin")) else {
             return;
         };
         let Some(seq) = app.session.active_sequence() else { return };

@@ -1768,6 +1768,7 @@ fn param_kind_label(kind: &filmcraft_project::ParamKind) -> &'static str {
         ParamKind::Text => "Text",
         ParamKind::Curve { .. } => "Curve",
         ParamKind::Wheel => "Wheel",
+        ParamKind::Gradient => "Gradient",
         ParamKind::Path => "Path",
     }
 }

@@ -82,9 +82,44 @@ const OP_HDR_WHEELS: u32 = 58u;
 const OP_RGB_MIXER: u32 = 59u;
 const OP_CST: u32 = 60u;
 const OP_NODE_SIZING: u32 = 61u;
+const OP_LUMA_KEY: u32 = 62u;
+const OP_COLOR_KEY: u32 = 63u;
+const OP_CORNER_PIN: u32 = 64u;
+const OP_MOSAIC: u32 = 65u;
+const OP_TWIRL: u32 = 66u;
+const OP_WAVE_WARP: u32 = 67u;
+const OP_LENS_DISTORTION: u32 = 68u;
+const OP_SPHERIZE: u32 = 69u;
+const OP_SHADOW_PREP: u32 = 70u;
+const OP_SHADOW_OVER: u32 = 71u;
+const OP_BASIC_3D: u32 = 72u;
+const OP_NOISE: u32 = 73u;
+const OP_ULTRA_KEY_MATTE: u32 = 74u;
+const OP_ULTRA_KEY_CHOKE: u32 = 75u;
+const OP_ULTRA_KEY_APPLY: u32 = 76u;
+const OP_OPACITY_MASK: u32 = 77u;
+const OP_ADJUST_MIX: u32 = 78u;
+const OP_DOWNSAMPLE_2X: u32 = 79u;
+const OP_DAG_MASK_WHITE: u32 = 80u;
+const OP_DAG_ZERO: u32 = 81u;
+const OP_DAG_SETTINGS: u32 = 82u;
+const OP_DAG_MERGE: u32 = 83u;
+const OP_EC_GLOW_EXTRACT: u32 = 84u;
+const OP_EC_GLOW_COMBINE: u32 = 85u;
+const OP_EC_TURBULENT_DISPLACE: u32 = 86u;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
+}
+
+fn fx_hash3_u32(x: u32, y: u32, z: u32) -> f32 {
+    var h = (x * 0x9E3779B9u) ^ (y * 0xC2B2AE3Du) ^ (z * 0x165667B1u);
+    h = h ^ (h >> 16u);
+    h = h * 0x85EBCA6Bu;
+    h = h ^ (h >> 13u);
+    h = h * 0xC2B2AE35u;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777216.0;
 }
 
 fn ld(p: vec2<i32>) -> vec4<f32> {
@@ -1823,6 +1858,40 @@ fn node_key_mix_px(p: vec2<i32>) -> vec4<f32> {
 }
 
 // One output pixel of every op but the running-sum box blur.
+fn dag_vfx_mask_sample(p: vec2<i32>, mask_kind: u32) -> f32 {
+    if mask_kind == 1u {
+        return clamp(textureLoad(mask_tex, p, 0).x, 0.0, 1.0);
+    }
+    let mp = textureLoad(mask_tex, p, 0);
+    let raw = select(0.2126 * mp.x + 0.7152 * mp.y + 0.0722 * mp.z, mp.w, mp.w < 0.999);
+    return clamp(raw, 0.0, 1.0);
+}
+
+fn dag_vfx_apply_settings(
+    base: vec4<f32>,
+    out_px: vec4<f32>,
+    p: vec2<i32>,
+    mask_kind: u32,
+    ch_bits: u32,
+    inv_mask: bool,
+    mul_by_mask: bool,
+    blend_val: f32,
+) -> vec4<f32> {
+    var m = 1.0;
+    if mask_kind != 0u {
+        let raw = dag_vfx_mask_sample(p, mask_kind);
+        m = select(raw, 1.0 - raw, inv_mask);
+    }
+    let k = clamp(blend_val * m, 0.0, 1.0);
+    let mul = select(1.0, m, mul_by_mask && mask_kind != 0u);
+    var res = base;
+    if (ch_bits & 1u) != 0u { res.x = (base.x + (out_px.x - base.x) * k) * mul; }
+    if (ch_bits & 2u) != 0u { res.y = (base.y + (out_px.y - base.y) * k) * mul; }
+    if (ch_bits & 4u) != 0u { res.z = (base.z + (out_px.z - base.z) * k) * mul; }
+    if (ch_bits & 8u) != 0u { res.w = (base.w + (out_px.w - base.w) * k) * mul; }
+    return res;
+}
+
 fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
     let s = size();
     let pc = vec2<f32>(p) + 0.5;
@@ -1907,17 +1976,35 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
             return select(o, o * a, a < 1.0);
         }
         case OP_RESAMPLE: {
-            // inverse map p0 = (a b c d), p1 = (e f opacity valid); rect i1 = x0 x1 y0 y1
+            // inverse map p0 = (a b c d), p1 = (e f opacity valid); rect i1 = x0 x1 y0 y1; p2.xy = src_size
             if u.p1.w == 0.0 || u32(p.x) < u.i1.x || u32(p.x) >= u.i1.y || u32(p.y) < u.i1.z || u32(p.y) >= u.i1.w {
                 return vec4(0.0);
             }
+            let src_w = select(f32(s.x), u.p2.x, u.p2.x > 0.0);
+            let src_h = select(f32(s.y), u.p2.y, u.p2.y > 0.0);
             let m0 = u.p0; let m1 = u.p1;
             let uu = m0.x * pc.x + m0.z * pc.y + m1.x;
             let vv = m0.y * pc.x + m0.w * pc.y + m1.y;
-            if uu < -1.0 || vv < -1.0 || uu > f32(s.x) + 1.0 || vv > f32(s.y) + 1.0 {
+            if uu < -1.0 || vv < -1.0 || uu > src_w + 1.0 || vv > src_h + 1.0 {
                 return vec4(0.0);
             }
-            return sample_bilinear(uu, vv) * m1.z;
+            return sample_bilinear_in(uu, vv, vec2<i32>(i32(src_w), i32(src_h))) * m1.z;
+        }
+        case OP_DOWNSAMPLE_2X: {
+            let dst_w = max(u.i1.x / 2u, 1u);
+            let dst_h = max(u.i1.y / 2u, 1u);
+            if u32(p.x) >= dst_w || u32(p.y) >= dst_h {
+                return vec4(0.0);
+            }
+            let sx = i32(p.x) * 2;
+            let sy = i32(p.y) * 2;
+            let mw = max(i32(u.i1.x) - 1, 0);
+            let mh = max(i32(u.i1.y) - 1, 0);
+            let a = ld(vec2(min(sx, mw), min(sy, mh)));
+            let b = ld(vec2(min(sx + 1, mw), min(sy, mh)));
+            let c = ld(vec2(min(sx, mw), min(sy + 1, mh)));
+            let d = ld(vec2(min(sx + 1, mw), min(sy + 1, mh)));
+            return (a + b + c + d) * 0.25;
         }
         case OP_HFLIP: {
             return ld(vec2(s.x - 1 - p.x, p.y));
@@ -2058,6 +2145,271 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
         case OP_NODE_SIZING: {
             return node_sizing_px(p);
         }
+        case OP_LUMA_KEY: {
+            let o = ld(p);
+            if o.a <= 0.0 {
+                return o;
+            }
+            var l = linear_to_srgb1(max(luma709(o.rgb / o.a), 0.0));
+            if u.i1.x != 0u {
+                l = 1.0 - l;
+            }
+            let th = u.p0.x;
+            let cut = u.p0.y;
+            var a = 1.0;
+            if l <= cut {
+                a = 0.0;
+            } else if l < max(th, cut + 1e-3) {
+                a = (l - cut) / max(th - cut, 1e-3);
+            }
+            return o * a;
+        }
+        case OP_COLOR_KEY: {
+            let o = ld(p);
+            if o.a <= 0.0 {
+                return o;
+            }
+            let c = enc(o.rgb / o.a);
+            let y = luma709(c);
+            let cb = (c.z - y) / 1.8556;
+            let cr = (c.x - y) / 1.5748;
+            let kycc = u.p0.xyz;
+            let tol = u.p0.w;
+            let soft = max(u.p1.x, 1e-6);
+            let d = sqrt((cb - kycc.y) * (cb - kycc.y) + (cr - kycc.z) * (cr - kycc.z)) + abs(y - kycc.x) * 0.15;
+            let alpha = clamp((d - tol) / soft, 0.0, 1.0);
+            let a = o.a * alpha;
+            return vec4(dec(c) * a, a);
+        }
+        case OP_CORNER_PIN: {
+            let denom = u.p1.z * pc.x + u.p1.w * pc.y + u.p2.x;
+            if abs(denom) < 1e-12 {
+                return vec4(0.0);
+            }
+            let uu = (u.p0.x * pc.x + u.p0.y * pc.y + u.p0.z) / denom;
+            let vv = (u.p0.w * pc.x + u.p1.x * pc.y + u.p1.y) / denom;
+            if uu < -1e-3 || vv < -1e-3 || uu > 1.0 + 1e-3 || vv > 1.0 + 1e-3 {
+                return vec4(0.0);
+            }
+            return sample_bilinear(uu * u.p2.y, vv * u.p2.z);
+        }
+        case OP_MOSAIC: {
+            let bw = u.p0.x;
+            let bh = u.p0.y;
+            let soft = u.p0.z;
+            let nx = i32(u.i1.x);
+            let ny = i32(u.i1.y);
+            let ti = min(i32(f32(p.x) / bw), nx - 1);
+            let tj = min(i32(f32(p.y) / bh), ny - 1);
+            let sharp = sample_clamped((f32(ti) + 0.5) * bw, (f32(tj) + 0.5) * bh);
+            if soft <= 0.0 {
+                return sharp;
+            }
+            let uu = (f32(p.x) + 0.5) / bw;
+            let vv = (f32(p.y) + 0.5) / bh;
+            let fx = clamp(uu - 0.5, 0.0, f32(nx - 1));
+            let fy = clamp(vv - 0.5, 0.0, f32(ny - 1));
+            let x0 = i32(floor(fx));
+            let y0 = i32(floor(fy));
+            let x1 = min(x0 + 1, nx - 1);
+            let y1 = min(y0 + 1, ny - 1);
+            let tx = fx - f32(x0);
+            let ty = fy - f32(y0);
+            let a = sample_clamped((f32(x0) + 0.5) * bw, (f32(y0) + 0.5) * bh);
+            let b = sample_clamped((f32(x1) + 0.5) * bw, (f32(y0) + 0.5) * bh);
+            let c = sample_clamped((f32(x0) + 0.5) * bw, (f32(y1) + 0.5) * bh);
+            let d = sample_clamped((f32(x1) + 0.5) * bw, (f32(y1) + 0.5) * bh);
+            let sm = mix(mix(a, b, tx), mix(c, d, tx), ty);
+            return mix(sharp, sm, soft);
+        }
+        case OP_TWIRL: {
+            let c = u.p0.xy;
+            let ang = u.p0.z;
+            let rad = u.p0.w;
+            let dxy = pc - c;
+            let d = length(dxy);
+            if d >= rad {
+                return ld(p);
+            }
+            let k = 1.0 - d / rad;
+            let a = ang * k * k;
+            let s = sin(a);
+            let co = cos(a);
+            return sample_bilinear(c.x + dxy.x * co - dxy.y * s, c.y + dxy.x * s + dxy.y * co);
+        }
+        case OP_WAVE_WARP: {
+            let hgt = u.p0.x;
+            let wid = u.p0.y;
+            let ux = u.p0.z;
+            let uy = u.p0.w;
+            let phase = u.p1.x;
+            let along = pc.x * ux + pc.y * uy;
+            let off = hgt * sin(along / wid * 6.283185307 - phase);
+            return sample_bilinear(pc.x - uy * off, pc.y + ux * off);
+        }
+        case OP_LENS_DISTORTION: {
+            let k = u.p0.x;
+            let c = u.p0.yz;
+            let norm = u.p0.w;
+            let dxy = (pc - c) / norm;
+            let r2 = dot(dxy, dxy);
+            let sc = 1.0 - k * r2;
+            return sample_bilinear(c.x + dxy.x * sc * norm, c.y + dxy.y * sc * norm);
+        }
+        case OP_SPHERIZE: {
+            let c = u.p0.xy;
+            let r = u.p0.z;
+            let dxy = pc - c;
+            let d = length(dxy);
+            if d >= r || d < 1e-9 {
+                return ld(p);
+            }
+            let n = d / r;
+            let k = 1.0 - 0.5 * sqrt(1.0 - n * n);
+            return sample_bilinear(c.x + dxy.x * k, c.y + dxy.y * k);
+        }
+        case OP_SHADOW_PREP: {
+            let dx = u.p0.x;
+            let dy = u.p0.y;
+            let op = u.p0.z;
+            let lc = u.p1.xyz;
+            let a = sample_bilinear(pc.x - dx, pc.y - dy).a * op;
+            return vec4(lc * a, a);
+        }
+        case OP_SHADOW_OVER: {
+            let orig = textureLoad(aux, p, 0);
+            let sh = ld(p);
+            return orig + sh * (1.0 - orig.a);
+        }
+        case OP_BASIC_3D: {
+            let px = pc.x - f32(s.x) * 0.5;
+            let py = pc.y - f32(s.y) * 0.5;
+            let dir = vec3(px, py, u.p0.w);
+            let denom = dot(u.p0.xyz, dir);
+            if abs(denom) < 1e-9 {
+                return vec4(0.0);
+            }
+            let tt = u.p2.w / denom;
+            if tt <= 0.0 {
+                return vec4(0.0);
+            }
+            let hit = vec3(dir.x * tt, dir.y * tt, dir.z * tt - u.p1.w);
+            let su = dot(hit, u.p1.xyz) + f32(s.x) * 0.5;
+            let sv = dot(hit, u.p2.xyz) + f32(s.y) * 0.5;
+            return sample_bilinear(su, sv);
+        }
+        case OP_NOISE: {
+            let o = ld(p);
+            let a = o.a;
+            if a <= 0.0 {
+                return o;
+            }
+            let amt = u.p0.x;
+            let grain = u.p0.y;
+            let colored = u.i1.x != 0u;
+            let clip_en = u.i1.y != 0u;
+            let seed = u.i1.z;
+            let gx = u32(pc.x / grain);
+            let gy = u32(pc.y / grain);
+            let n0 = fx_hash3_u32(gx, gy, seed) - 0.5;
+            var ns = vec3(n0);
+            if colored {
+                ns = vec3(n0, fx_hash3_u32(gx, gy, seed + 7777u) - 0.5, fx_hash3_u32(gx, gy, seed + 99991u) - 0.5);
+            }
+            let c = enc(o.rgb / a);
+            var out_c = c + ns * amt;
+            if clip_en {
+                out_c = clamp(out_c, vec3(0.0), vec3(1.0));
+            }
+            return vec4(dec(out_c) * a, a);
+        }
+        case OP_ULTRA_KEY_MATTE: {
+            let o = ld(p);
+            if o.a <= 1e-6 {
+                return vec4(0.0, 0.0, 0.0, 1.0);
+            }
+            let v = enc(o.rgb / o.a);
+            let y_l = luma709(v);
+            let y_cb = (v.z - y_l) / 1.8556;
+            let y_cr = (v.x - y_l) / 1.5748;
+            let k = u.p0.xyz;
+            let kmag2 = u.p0.w;
+            let hl = u.p1.x;
+            let sh = u.p1.y;
+            let tol = u.p1.z;
+            let ped = u.p1.w;
+            let gain = u.p2.x;
+            let proj = (y_cb * k.y + y_cr * k.z) / kmag2;
+            let dc = y_cb - proj * k.y;
+            let dr = y_cr - proj * k.z;
+            let perp = sqrt(dc * dc + dr * dr) / sqrt(kmag2);
+            let keyness = clamp(proj, 0.0, 1.5) * (1.0 - smoothstep_fx(0.0, tol, perp));
+            var m = clamp(1.0 - keyness * gain, 0.0, 1.0);
+            m += max(y_l - k.x, 0.0) * hl * 2.0 * min(keyness, 1.0);
+            m += max(k.x - y_l, 0.0) * sh * 2.0 * min(keyness, 1.0);
+            let a = clamp((clamp(m, 0.0, 1.0) - ped) / (1.0 - ped), 0.0, 1.0);
+            return vec4(a, a, a, 1.0);
+        }
+        case OP_ULTRA_KEY_CHOKE: {
+            let raw = textureLoad(mask_tex, p, 0).x;
+            let bb = ld(p).x;
+            let c = u.p0.x;
+            let choked = clamp((bb - c) / (1.0 - c), 0.0, 1.0);
+            let a = min(raw, choked);
+            return vec4(a, a, a, 1.0);
+        }
+        case OP_ULTRA_KEY_APPLY: {
+            let orig = textureLoad(aux, p, 0);
+            let src_a = orig.a;
+            var a = ld(p).x;
+            let contrast = u.p0.x;
+            let mid = u.p0.y;
+            if contrast > 0.0 {
+                let g = 1.0 + contrast * 4.0;
+                a = clamp((a - mid) * g + mid, 0.0, 1.0);
+            }
+            let spill = u.p0.z;
+            let desat = u.p0.w;
+            let range = u.p1.x;
+            let sluma = u.p1.y;
+            let cc_s = u.p1.z;
+            let cc_h = u.p1.w;
+            let cc_l = u.p2.x;
+            let out_mode = u.i1.x;
+            let dom = u.i1.y;
+            let cc = u.i1.z != 0u;
+            let straight = select(vec3(0.0), orig.rgb / src_a, src_a > 1e-6);
+            var v = enc(straight);
+            let vo = select(select(v.xy, v.xz, dom == 1u), v.yz, dom == 0u);
+            let vd = select(select(v.z, v.y, dom == 1u), v.x, dom == 0u);
+            let limit = max(vo.x, vo.y) * (1.0 - range) + (vo.x + vo.y) * 0.5 * range;
+            let excess = max(vd - limit, 0.0);
+            if excess > 0.0 && spill > 0.0 {
+                let l0 = luma709(v);
+                if dom == 0u { v.x -= excess * spill; } else if dom == 1u { v.y -= excess * spill; } else { v.z -= excess * spill; }
+                let l1 = luma709(v);
+                let lm = luma709(v);
+                v = lm + (v - lm) * (1.0 - desat * min(excess * 4.0, 1.0));
+                v += (l0 - l1) * sluma;
+            }
+            if cc {
+                var h = rgb_to_hsl(clamp(v, vec3(0.0), vec3(1.0)));
+                h.x = h.x + cc_h - floor(h.x + cc_h);
+                h.y = clamp(h.y * cc_s, 0.0, 1.0);
+                h.z = clamp(h.z * cc_l, 0.0, 1.0);
+                v = hsl_to_rgb(h.x, h.y, h.z);
+            }
+            let l = dec(v);
+            if out_mode == 1u {
+                let g = srgb_to_linear1(a);
+                return vec4(g * src_a, g * src_a, g * src_a, src_a);
+            }
+            if out_mode == 2u {
+                return vec4(l * src_a, src_a);
+            }
+            let na = a * src_a;
+            return vec4(l * na, na);
+        }
         case OP_LUMETRI_LOOK: {
             let o = ld(p);
             let a = o.a;
@@ -2099,6 +2451,126 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
         }
         case OP_MASK_MIX: {
             return mask_mix_px(p);
+        }
+        case OP_OPACITY_MASK: {
+            return ld(p) * textureLoad(mask_tex, p, 0).x;
+        }
+        case OP_ADJUST_MIX: {
+            let orig = textureLoad(aux, p, 0);
+            let adj = ld(p);
+            var k = u.p0.x;
+            if u.i1.x != 0u {
+                k *= textureLoad(mask_tex, p, 0).x;
+            }
+            return orig + (adj - orig) * k;
+        }
+        case OP_DAG_MASK_WHITE: {
+            let c = clamp(textureLoad(mask_tex, p, 0).x, 0.0, 1.0);
+            return vec4(c, c, c, c);
+        }
+        case OP_DAG_ZERO: {
+            return vec4(0.0);
+        }
+        case OP_DAG_SETTINGS: {
+            let base = textureLoad(aux, p, 0);
+            let out_px = ld(p);
+            return dag_vfx_apply_settings(base, out_px, p, u.i1.x, u.i1.y, u.i1.z != 0u, u.i1.w != 0u, u.p0.x);
+        }
+        case OP_DAG_MERGE: {
+            let bg = textureLoad(aux, p, 0);
+            let fg = ld(p);
+            let ad = clamp(bg.a, 0.0, 1.0);
+            let asrc = clamp(fg.a, 0.0, 1.0);
+            let bg_s = select(vec3(0.0), bg.rgb / ad, ad > 1e-7);
+            let fg_s = select(vec3(0.0), fg.rgb / asrc, asrc > 1e-7);
+            let mode = u.i1.y;
+            var blended: vec3<f32>;
+            if mode == 0u {
+                blended = fg_s;
+            } else if mode == 10u {
+                let bh = rgb_to_hsl(clamp(bg_s, vec3(0.0), vec3(1.0)));
+                let th = rgb_to_hsl(clamp(fg_s, vec3(0.0), vec3(1.0)));
+                blended = hsl_to_rgb(th.x, th.y, bh.z);
+            } else if mode == 11u {
+                let bh = rgb_to_hsl(clamp(bg_s, vec3(0.0), vec3(1.0)));
+                let th = rgb_to_hsl(clamp(fg_s, vec3(0.0), vec3(1.0)));
+                blended = hsl_to_rgb(bh.x, bh.y, th.z);
+            } else {
+                blended = vec3(
+                    dag_blend_ch(bg_s.x, fg_s.x, mode),
+                    dag_blend_ch(bg_s.y, fg_s.y, mode),
+                    dag_blend_ch(bg_s.z, fg_s.z, mode),
+                );
+            }
+            var out_a = asrc + ad * (1.0 - asrc);
+            var w_overlap = asrc * ad;
+            var w_fg = asrc * (1.0 - ad);
+            var w_bg = ad * (1.0 - asrc);
+            switch u.i1.z {
+                case 1u: { out_a = asrc * ad; w_overlap = asrc * ad; w_fg = 0.0; w_bg = 0.0; }
+                case 2u: { out_a = asrc * (1.0 - ad); w_overlap = 0.0; w_fg = asrc * (1.0 - ad); w_bg = 0.0; }
+                case 3u: { out_a = ad; w_overlap = asrc * ad; w_fg = 0.0; w_bg = ad * (1.0 - asrc); }
+                case 4u: { out_a = asrc * (1.0 - ad) + ad * (1.0 - asrc); w_overlap = 0.0; w_fg = asrc * (1.0 - ad); w_bg = ad * (1.0 - asrc); }
+                default: {}
+            }
+            let merged = vec4(w_overlap * blended + w_fg * fg_s + w_bg * bg_s, clamp(out_a, 0.0, 1.0));
+            let flags = u.i1.w;
+            return dag_vfx_apply_settings(bg, merged, p, u.i1.x, flags & 15u, (flags & 16u) != 0u, (flags & 32u) != 0u, u.p0.x);
+        }
+        case OP_EC_GLOW_EXTRACT: {
+            let px = ld(p);
+            let a = px.a;
+            if a <= 1e-6 {
+                return vec4(0.0);
+            }
+            let alpha_based = u.i1.x != 0u;
+            let use_colors = u.i1.y != 0u;
+            let looping = u.i1.z;
+            let thr = u.p0.x;
+            let l = select(0.2126 * (px.r / a) + 0.7152 * (px.g / a) + 0.0722 * (px.b / a), a, alpha_based);
+            let d = max(1.0 - thr, 1e-3);
+            let k = clamp((l - thr) / d, 0.0, 1.0);
+            let ga = select(a, k * a, alpha_based);
+            if use_colors {
+                let raw_v = l * u.p0.y + u.p0.z;
+                let raw = raw_v - floor(raw_v);
+                var uv = 1.0 - raw;
+                if looping == 1u {
+                    uv = raw;
+                } else if looping == 2u {
+                    uv = select((1.0 - raw) * 2.0, raw * 2.0, raw < 0.5);
+                } else if looping == 3u {
+                    uv = select((raw - 0.5) * 2.0, 1.0 - raw * 2.0, raw < 0.5);
+                }
+                let m = clamp(u.p0.w, 0.01, 0.99);
+                let t = select(0.5 + 0.5 * (uv - m) / (1.0 - m), 0.5 * uv / m, uv < m);
+                let c = mix(u.p1.rgb, u.p2.rgb, t);
+                return vec4(c * (k * a), ga);
+            }
+            if alpha_based {
+                return vec4(px.rgb * k, ga);
+            }
+            let c = clamp((px.rgb / a - vec3(thr)) / d, vec3(0.0), vec3(1.0)) * a;
+            return vec4(c, ga);
+        }
+        case OP_EC_GLOW_COMBINE: {
+            let o = textureLoad(aux, p, 0);
+            let g = ld(p);
+            let intensity = u.p0.x;
+            let alpha_based = u.i1.y != 0u;
+            let gs = vec4(g.rgb * intensity, select(g.a, g.a * intensity, alpha_based));
+            switch u.i1.x {
+                case 1u: {
+                    let k = max(1.0 - o.a, 0.0);
+                    return vec4(o.rgb + gs.rgb * k, clamp(o.a + gs.a * k, 0.0, 1.0));
+                }
+                case 2u: {
+                    return vec4(gs.rgb, clamp(gs.a, 0.0, 1.0));
+                }
+                default: {
+                    return vec4(o.rgb + gs.rgb, clamp(o.a + gs.a * (1.0 - o.a), 0.0, 1.0));
+                }
+            }
         }
         case OP_MIDTONE_DETAIL: {
             let o = textureLoad(aux, p, 0);
@@ -2157,6 +2629,9 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
         case OP_DAG_COMBINE: {
             return dag_combine_px(p);
         }
+        case OP_EC_TURBULENT_DISPLACE: {
+            return ec_turbulent_displace_px(p);
+        }
         default: {
             let o = ld(p);
             let a = o.a;
@@ -2212,4 +2687,146 @@ fn fx_run(@builtin(global_invocation_id) id: vec3<u32>) {
             acc += ld(select(vec2(j, line), vec2(line, j), vertical));
         }
     }
+}
+
+fn td_lattice(ix: i32, iy: i32, iz: i32, s: u32) -> f32 {
+    var h: u32 = (u32(ix) * 0x27d4eb2du) ^ (u32(iy) * 0x165667b1u) ^ (u32(iz) * 0x9e3779b9u) ^ (s * 0x85ebca6bu);
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12u;
+    h *= 0x297a2d39u;
+    h ^= h >> 15u;
+    return f32(h & 0xffffu) / 65535.0;
+}
+
+fn td_fade(t: f32) -> f32 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn td_noise_lin_z(x: f32, y: f32, z: f32, s: u32) -> f32 {
+    let x0 = floor(x);
+    let y0 = floor(y);
+    let z0 = floor(z);
+    let fx = td_fade(x - x0);
+    let fy = td_fade(y - y0);
+    let fz = z - z0;
+    let ix = i32(x0);
+    let iy = i32(y0);
+    let iz = i32(z0);
+    let c000 = td_lattice(ix, iy, iz, s);
+    let c100 = td_lattice(ix + 1, iy, iz, s);
+    let c010 = td_lattice(ix, iy + 1, iz, s);
+    let c110 = td_lattice(ix + 1, iy + 1, iz, s);
+    let c001 = td_lattice(ix, iy, iz + 1, s);
+    let c101 = td_lattice(ix + 1, iy, iz + 1, s);
+    let c011 = td_lattice(ix, iy + 1, iz + 1, s);
+    let c111 = td_lattice(ix + 1, iy + 1, iz + 1, s);
+    let a = mix(mix(c000, c100, fx), mix(c010, c110, fx), fy);
+    let b = mix(mix(c001, c101, fx), mix(c011, c111, fx), fy);
+    return mix(a, b, fz);
+}
+
+fn td_fbm(u_coord: f32, v_coord: f32, z: f32, s: u32, octaves: f32, falloff: f32) -> f32 {
+    let n_oct = max(i32(ceil(octaves)), 1);
+    let frac = octaves - floor(octaves);
+    var sum = 0.0;
+    var norm = 0.0;
+    var amp = 1.0;
+    var freq = 1.0;
+    for (var o = 0; o < n_oct; o++) {
+        let w = select(1.0, frac, o + 1 == n_oct && frac > 0.0);
+        sum += td_noise_lin_z(u_coord * freq, v_coord * freq, z + f32(o) * 5.17, s + u32(o) * 101u) * amp * w;
+        norm += amp * w;
+        amp *= falloff;
+        freq *= 2.0;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+fn td_sample_n(u_coord: f32, v_coord: f32, s_off: u32) -> f32 {
+    let kind = u.i1.x;
+    let seed = u.i1.w + s_off;
+    let octaves = u.p1.x;
+    let evo = u.p1.y;
+    let cycle = u.p1.z;
+    let falloff = select(0.5, 0.3, kind >= 3u && kind <= 5u);
+    if cycle >= 1.0 {
+        let z = evo - cycle * floor(evo / cycle);
+        let t = z / cycle;
+        return (td_fbm(u_coord, v_coord, z, seed, octaves, falloff) * (1.0 - t)
+            + td_fbm(u_coord, v_coord, z - cycle, seed, octaves, falloff) * t) - 0.5;
+    }
+    return td_fbm(u_coord, v_coord, evo, seed, octaves, falloff) - 0.5;
+}
+
+fn ec_turbulent_displace_px(p: vec2<i32>) -> vec4<f32> {
+    let amount = u.p0.x;
+    if abs(amount) < 1e-9 {
+        return ld(p);
+    }
+    let kind = u.i1.x;
+    let pin = u.i1.y;
+    let locked = u.i1.z != 0u;
+    let td_size = u.p0.y;
+    let off = u.p0.zw;
+    let s = size();
+    let lw = f32(s.x);
+    let lh = f32(s.y);
+    let pc = vec2<f32>(p) + vec2(0.5);
+    let uc = (pc.x - off.x) / td_size;
+    let vc = (pc.y - off.y) / td_size;
+    var dx = 0.0;
+    var dy = 0.0;
+    if kind == 1u || kind == 2u || kind == 4u || kind == 5u {
+        let e = 0.05;
+        let gx = (td_sample_n(uc + e, vc, 0u) - td_sample_n(uc - e, vc, 0u)) / (2.0 * e);
+        let gy = (td_sample_n(uc, vc + e, 0u) - td_sample_n(uc, vc - e, 0u)) / (2.0 * e);
+        let k = amount * 0.25;
+        if kind == 1u || kind == 4u {
+            dx = gx * k;
+            dy = gy * k;
+        } else {
+            dx = -gy * k;
+            dy = gx * k;
+        }
+    } else if kind == 6u {
+        dy = td_sample_n(uc, vc, 17u) * amount;
+    } else if kind == 7u {
+        dx = td_sample_n(uc, vc, 0u) * amount;
+    } else if kind == 8u {
+        let a = td_sample_n(uc, vc, 0u) * amount;
+        dx = a;
+        dy = a;
+    } else {
+        dx = td_sample_n(uc, vc, 0u) * amount;
+        dy = td_sample_n(uc, vc, 17u) * amount;
+    }
+    let edge = max(min(lw, lh) * select(0.1, 0.25, locked), 1.0);
+    let l = clamp((pc.x - 0.5) / edge, 0.0, 1.0);
+    let r = clamp((lw - 0.5 - pc.x) / edge, 0.0, 1.0);
+    let t = clamp((pc.y - 0.5) / edge, 0.0, 1.0);
+    let bt = clamp((lh - 0.5 - pc.y) / edge, 0.0, 1.0);
+    var pk = 1.0;
+    if pin == 1u {
+        pk = min(min(l, r), min(t, bt));
+    } else if pin == 2u {
+        pk = min(t, bt);
+    } else if pin == 3u {
+        pk = min(l, r);
+    } else if pin == 4u {
+        pk = l;
+    } else if pin == 5u {
+        pk = t;
+    } else if pin == 6u {
+        pk = r;
+    } else if pin == 7u {
+        pk = bt;
+    }
+    var sx = pc.x + dx * pk;
+    var sy = pc.y + dy * pk;
+    if locked {
+        sx = clamp(sx, 0.5, lw - 0.5);
+        sy = clamp(sy, 0.5, lh - 0.5);
+    }
+    return sample_bilinear(sx, sy);
 }

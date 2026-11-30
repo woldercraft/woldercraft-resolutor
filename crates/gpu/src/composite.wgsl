@@ -403,7 +403,15 @@ fn fs_blend(in: VOut) -> @location(0) vec4<f32> {
 
 // ---- final pass: accumulator (linear premul) over black → sRGB target
 
+struct FinalColor {
+    p: vec4<f32>,
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
+};
+
 @group(0) @binding(0) var accum: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> final_color: FinalColor;
 
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -414,7 +422,36 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_full(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let c = clamp(textureLoad(accum, vec2<i32>(pos.xy), 0).rgb, vec3(0.0), vec3(1.0));
+    var c = textureLoad(accum, vec2<i32>(pos.xy), 0).rgb;
+    if final_color.p.x > 0.5 {
+        let m = max(max(c.r, c.g), c.b);
+        if m > 0.0 {
+            let nits = m * 203.0;
+            var k = 1.0;
+            if nits >= 1000.0 {
+                k = 1.0 / m;
+            } else if nits > 1e-6 {
+                k = eetf(nits, 1000.0, 203.0) / nits;
+            }
+            c = c * k;
+        }
+    }
+    if final_color.p.z > 0.5 {
+        c = vec3(dot(final_color.m0.xyz, c), dot(final_color.m1.xyz, c), dot(final_color.m2.xyz, c));
+    }
+    if final_color.p.y > 0.5 {
+        let mn = min(min(c.r, c.g), c.b);
+        if mn < 0.0 {
+            let l = vec3(final_color.m0.w, final_color.m1.w, final_color.m2.w);
+            let y = dot(l, c);
+            if y <= 0.0 {
+                c = vec3(0.0);
+            } else {
+                c = max(y + (c - y) * (y / (y - mn)), vec3(0.0));
+            }
+        }
+    }
+    c = clamp(c, vec3(0.0), vec3(1.0));
     let lo = c * 12.92;
     let hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
     return vec4(select(hi, lo, c <= vec3(0.0031308)), 1.0);

@@ -159,6 +159,16 @@ fn cases() -> Vec<(&'static str, Vec<(&'static str, ParamValue)>, bool)> {
         ("change_to_color", vec![("hue_tol", fl(30.0)), ("softness", fl(10.0)), ("to", col(0.9, 0.9, 0.1))], true),
         ("color_pass", vec![("similarity", fl(30.0))], true),
         ("color_pass", vec![("similarity", fl(45.0)), ("reverse", ParamValue::Bool(true)), ("color", col(0.2, 0.4, 0.9))], true),
+        ("color_key", vec![("color", col(0.1, 0.7, 0.2)), ("tolerance", fl(60.0)), ("feather", fl(15.0))], false),
+        ("color_key", vec![("color", col(0.0, 0.0, 1.0)), ("tolerance", fl(0.0)), ("feather", fl(0.0))], false),
+        ("luma_key", vec![("threshold", fl(50.0)), ("cutoff", fl(20.0))], false),
+        ("luma_key", vec![("threshold", fl(75.0)), ("cutoff", fl(30.0)), ("invert", ParamValue::Bool(true))], false),
+        ("ultra_key", vec![("key_color", col(0.0, 0.8, 0.2)), ("choke", fl(20.0)), ("soften", fl(15.0)), ("spill", fl(60.0))], false),
+        (
+            "ultra_key",
+            vec![("key_color", col(0.1, 0.2, 0.9)), ("setting", ch(2)), ("output", ch(1)), ("cc_hue", fl(30.0)), ("cc_saturation", fl(120.0))],
+            false,
+        ),
         ("gamma_correction", vec![("gamma", fl(5.0))], false),
         ("gamma_correction", vec![("gamma", fl(28.0))], false),
         ("gamma_correction", vec![("gamma", fl(0.0))], false),
@@ -229,6 +239,26 @@ fn cases() -> Vec<(&'static str, Vec<(&'static str, ParamValue)>, bool)> {
         ("vertical_flip", vec![], false),
         ("mirror", vec![("center", pt(20.0, 10.0)), ("angle", fl(30.0))], false),
         ("mirror", vec![("angle", fl(200.0))], false),
+        (
+            "corner_pin",
+            vec![("upper_left", pt(4.0, 3.0)), ("upper_right", pt(50.0, 6.0)), ("lower_right", pt(58.0, 42.0)), ("lower_left", pt(2.0, 45.0))],
+            false,
+        ),
+        ("mosaic", vec![("horizontal", fl(8.0)), ("vertical", fl(6.0))], true),
+        ("mosaic", vec![("horizontal", fl(8.0)), ("vertical", fl(6.0)), ("softness", fl(50.0))], false),
+        ("twirl", vec![("angle", fl(90.0)), ("radius", fl(40.0)), ("center", pt(32.0, 24.0))], false),
+        ("wave_warp", vec![("height", fl(12.0)), ("width", fl(24.0)), ("direction", fl(45.0))], false),
+        ("lens_distortion", vec![("curvature", fl(35.0)), ("h_decentering", fl(10.0)), ("v_decentering", fl(-15.0))], false),
+        ("spherize", vec![("radius", fl(22.0)), ("center", pt(32.0, 24.0))], false),
+        (
+            "drop_shadow",
+            vec![("distance", fl(6.0)), ("direction", fl(135.0)), ("softness", fl(8.0)), ("opacity", fl(75.0)), ("color", col(0.1, 0.2, 0.4))],
+            false,
+        ),
+        ("drop_shadow", vec![("distance", fl(4.0)), ("softness", fl(0.0)), ("only", ParamValue::Bool(true))], false),
+        ("basic_3d", vec![("swivel", fl(25.0)), ("tilt", fl(-15.0)), ("distance", fl(10.0))], false),
+        ("noise", vec![("amount", fl(25.0)), ("color", ParamValue::Bool(true)), ("clip", ParamValue::Bool(true))], false),
+        ("noise", vec![("amount", fl(40.0)), ("color", ParamValue::Bool(false)), ("grain_size", fl(3.0))], false),
         ("offset", vec![("shift", pt(10.0, 30.0)), ("blend", fl(25.0))], false),
         ("offset", vec![("shift", pt(-1e5, 7.25))], false),
         ("asc_cdl", vec![("r_slope", fl(1.4)), ("g_offset", fl(-0.1)), ("b_power", fl(2.2)), ("saturation", fl(1.6))], false),
@@ -585,9 +615,7 @@ fn hostile_parameters_are_bounded() {
         effect("offset", &[("shift", pt(f64::INFINITY, 0.0))]),
         effect("levels", &[("in_black", fl(f64::NEG_INFINITY))]),
         effect("transform", &[("scale_height", fl(1e300))]),
-        // minifying resamples (the CPU's mip path) stay on the CPU
-        effect("transform", &[("scale_height", fl(20.0))]),
-        effect("crop", &[("left", fl(-300.0)), ("zoom", ParamValue::Bool(true))]),
+        effect("transform", &[("scale_height", fl(0.0))]),
         effect("vignette", &[("amount", fl(f64::NAN))]),
         effect("vignette", &[("midpoint", fl(f64::INFINITY))]),
         effect("vignette", &[("roundness", fl(f64::NAN))]),
@@ -1487,5 +1515,266 @@ fn gpu_lumetri_hdr_matches_cpu() {
         let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
         let (worst, flips) = compare(&cpu.px, &gpu);
         assert!(worst <= 5e-3 && flips <= FLIPS, "{working:?}: HDR CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_flat_effect_and_opacity_masks_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let px = picture(w, h);
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let mut inv = effect("invert", &[]);
+    let mut m = filmcraft_project::Mask::new("Rect", filmcraft_project::MaskPath::rect(4.0, 4.0, 24.0, 18.0));
+    m.feather.value = fl(3.0);
+    inv.masks.push(m.clone());
+
+    let op_masked = FxOp::eval_masked(&inv, &ctx, w as usize, h as usize).expect("eval_masked");
+    assert!(op_masked.gpu_ok());
+    let flat_cov = filmcraft_render::mask::prepare(&[m], Tick::ZERO, 1.0);
+    let op_opacity = FxOp::OpacityMask(filmcraft_render::gpufx::MaskCoverage::from_flat(w, h, std::sync::Arc::new(flat_cov)));
+    assert!(op_opacity.gpu_ok());
+
+    let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+    op_masked.apply(&mut cpu);
+    op_opacity.apply(&mut cpu);
+
+    let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op_masked, op_opacity] };
+    let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
+    let (worst, flips) = compare(&cpu.px, &gpu);
+    assert!(worst <= EXACT && flips <= FLIPS, "GPU mask mismatch worst={worst:.2e}, flips={flips:.4}");
+}
+
+#[test]
+fn gpu_minifying_transform_and_crop_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64u32, 48u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u, v, ((x + y) % 5) as f32 * 0.2, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+    let mut tr = effect("transform", &[("scale_height", fl(20.0)), ("rotation", fl(15.0))]);
+    tr.param_mut("uniform_scale").unwrap().value = ParamValue::Bool(true);
+    let mut cr = effect("crop", &[("left", fl(-60.0)), ("right", fl(-60.0))]);
+    cr.param_mut("zoom").unwrap().value = ParamValue::Bool(true);
+
+    for (name, e) in [("minify_transform_20pct", tr), ("minify_crop_zoom", cr)] {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).expect(name);
+        assert!(op.gpu_ok(), "{name} should be gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= EXACT && flips <= FLIPS, "{name}: CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_vfx_dag_matches_cpu() {
+    use filmcraft_geom::Vec2;
+    use filmcraft_project::{
+        LayerBlendMode, Mask, MaskPath, MergeOperator, Param, VfxEdge, VfxEndpoint, VfxGraph, VfxInputSlot, VfxNode, VfxNodeId, VfxNodeKind, VfxNodeSettings,
+        VfxPortKind,
+    };
+
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (48u32, 32u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u * 0.8 + 0.1, v * 0.7 + 0.15, 0.4, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    // Build a diamond DAG:
+    // MediaIn -> Invert (n1) -\
+    //         -> Tint (n2)   --> Merge (Screen, scale 0.6, Mask n4) -> MediaOut
+    let mut g = VfxGraph::new();
+    let mut mask = Mask::new("Mask 1", MaskPath::rect(0.2, 0.2, 0.8, 0.8));
+    mask.feather.value = fl(4.0);
+    g.nodes = vec![
+        VfxNode {
+            id: VfxNodeId(1),
+            kind: VfxNodeKind::Effect(effect("invert", &[])),
+            label: Some("Invert".into()),
+            pos: [0.0; 2],
+            enabled: true,
+            settings: VfxNodeSettings::default(),
+        },
+        VfxNode {
+            id: VfxNodeId(2),
+            kind: VfxNodeKind::Effect(effect("tint", &[("amount", fl(75.0))])),
+            label: Some("Tint".into()),
+            pos: [0.0; 2],
+            enabled: true,
+            settings: VfxNodeSettings::default(),
+        },
+        VfxNode {
+            id: VfxNodeId(3),
+            kind: VfxNodeKind::Merge {
+                blend_mode: LayerBlendMode::Screen,
+                operator: MergeOperator::Over,
+                center: Param::new(ParamValue::Vec2(Vec2::new(0.55, 0.45))),
+                size: Param::new(ParamValue::Float(0.6)),
+                angle: Param::new(ParamValue::Float(12.0)),
+            },
+            label: Some("Merge".into()),
+            pos: [0.0; 2],
+            enabled: true,
+            settings: VfxNodeSettings::default(),
+        },
+        VfxNode {
+            id: VfxNodeId(4),
+            kind: VfxNodeKind::Mask(mask),
+            label: Some("Mask".into()),
+            pos: [0.0; 2],
+            enabled: true,
+            settings: VfxNodeSettings::default(),
+        },
+    ];
+    g.edges = vec![
+        VfxEdge { from: VfxEndpoint::MediaIn, to: VfxEndpoint::Node(VfxNodeId(1)), to_slot: VfxInputSlot::Main, kind: VfxPortKind::Image },
+        VfxEdge { from: VfxEndpoint::MediaIn, to: VfxEndpoint::Node(VfxNodeId(2)), to_slot: VfxInputSlot::Main, kind: VfxPortKind::Image },
+        VfxEdge { from: VfxEndpoint::Node(VfxNodeId(1)), to: VfxEndpoint::Node(VfxNodeId(3)), to_slot: VfxInputSlot::Main, kind: VfxPortKind::Image },
+        VfxEdge { from: VfxEndpoint::Node(VfxNodeId(2)), to: VfxEndpoint::Node(VfxNodeId(3)), to_slot: VfxInputSlot::Foreground, kind: VfxPortKind::Image },
+        VfxEdge { from: VfxEndpoint::Node(VfxNodeId(4)), to: VfxEndpoint::Node(VfxNodeId(3)), to_slot: VfxInputSlot::EffectMask, kind: VfxPortKind::Mask },
+        VfxEdge { from: VfxEndpoint::Node(VfxNodeId(3)), to: VfxEndpoint::MediaOut, to_slot: VfxInputSlot::Main, kind: VfxPortKind::Image },
+    ];
+
+    assert!(filmcraft_render::vfx_dag::vfx_graph_gpu_ok(&g));
+    let dag = filmcraft_render::vfx_dag::compile_vfx_graph(&g, &ctx, w as usize, h as usize).expect("compile_vfx_graph");
+    let op = FxOp::VfxDag(std::sync::Arc::new(dag));
+    assert!(op.gpu_ok());
+
+    let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px };
+    filmcraft_render::vfx_graph::apply_vfx_graph_cpu(&g, &mut cpu, &ctx, VfxEndpoint::MediaOut);
+
+    let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+    let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
+    let (worst, flips) = compare(&cpu.px, &gpu);
+    assert!(worst <= EXACT && flips <= FLIPS, "VfxDag CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}");
+}
+
+#[test]
+fn gpu_ec_fastbox_matches_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u, v, 0.3, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+    let mut e = effect("ec.blur.fastbox", &[("radius", fl(3.0)), ("iterations", fl(2.0))]);
+    e.param_mut("repeatEdge").unwrap().value = ParamValue::Bool(true);
+    let op = FxOp::eval(&e, &ctx, w as usize, h as usize).expect("ec.blur.fastbox eval");
+    assert!(op.gpu_ok());
+    let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px };
+    op.apply(&mut cpu);
+    let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+    let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
+    let (worst, flips) = compare(&cpu.px, &gpu);
+    assert!(worst <= EXACT && flips <= FLIPS, "ec.blur.fastbox CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}");
+}
+
+#[test]
+fn gpu_ec_glow_matches_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let bright = if (10..22).contains(&x) && (6..18).contains(&y) { 0.95 } else { 0.2 };
+            px.extend_from_slice(&[bright, bright * 0.6, 0.2, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+    for (colors, op_mode) in [(0u32, 0u32), (1, 1), (1, 2)] {
+        let mut e = effect("ec.stylize.glow", &[("threshold", fl(50.0)), ("radius", fl(8.0)), ("intensity", fl(1.5))]);
+        e.param_mut("colors").unwrap().value = ParamValue::Choice(colors);
+        e.param_mut("operation").unwrap().value = ParamValue::Choice(op_mode);
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).expect("ec.stylize.glow eval");
+        assert!(op.gpu_ok());
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= 1e-3 && flips <= FLIPS, "ec.stylize.glow ({colors}, {op_mode}) CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_ec_turbulentdisplace_matches_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u, v, 0.3, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+    for (kind, pin, cycle_on) in [(0u32, 1u32, false), (1, 0, true), (2, 8, false), (3, 4, true)] {
+        let mut e = effect("ec.distort.turbulentdisplace", &[("amount", fl(35.0)), ("size", fl(16.0)), ("complexity", fl(2.5)), ("evolution", fl(45.0))]);
+        e.param_mut("displacement").unwrap().value = ParamValue::Choice(kind);
+        e.param_mut("pinning").unwrap().value = ParamValue::Choice(pin);
+        e.param_mut("evolutionOptions/cycleEvolution").unwrap().value = ParamValue::Bool(cycle_on);
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).expect("ec.distort.turbulentdisplace eval");
+        assert!(op.gpu_ok());
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).expect("gpu returned None");
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(
+            worst <= 5e-4 && flips <= FLIPS,
+            "ec.distort.turbulentdisplace ({kind}, {pin}, {cycle_on}) CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}"
+        );
     }
 }

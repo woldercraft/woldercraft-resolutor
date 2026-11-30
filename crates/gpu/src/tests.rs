@@ -663,8 +663,11 @@ fn gpu_adjustment_step_matches_cpu_between_layers() {
         effect("lumetri", &[("contrast", 20.0), ("exposure", -0.25), ("vignette_amount", -3.0)]),
     ];
     let ops: Vec<FxOp> = chain.iter().map(|e| FxOp::eval(e, &cx, w, h).filter(FxOp::gpu_ok).expect("GPU op")).collect();
-    let plan =
-        FramePlan::Composite { width: w, height: h, steps: vec![PlanStep::Layers(vec![below]), PlanStep::Adjust { ops }, PlanStep::Layers(vec![above])] };
+    let plan = FramePlan::Composite {
+        width: w,
+        height: h,
+        steps: vec![PlanStep::Layers(vec![below]), PlanStep::Adjust { ops, opacity: 1.0, blend: Blend::Normal, mask: None }, PlanStep::Layers(vec![above])],
+    };
     let reference = execute_cpu(&plan);
     // with the effect stage the step runs on the GPU; without one (a device that fails its
     // validation) the frame is composited on the CPU, with the same picture
@@ -709,6 +712,180 @@ fn gpu_adjustment_step_matches_cpu_between_layers() {
         assert_eq!(px.get(i..i + 4), Some(&[0.0, 0.0, 1.0, 1.0][..]), "the layer above the adjustment layer is untouched");
         let want = if stage { (3, 0) } else { (0, 2) };
         assert_eq!((c.gpu_adjustments, c.cpu_adjustments), want, "stage {stage}");
+    }
+}
+
+#[test]
+fn flexible_adjustment_step_matches_cpu_with_opacity_blend_and_mask() {
+    use filmcraft_project::{MaskKind, MaskMode, ParamValue};
+    use filmcraft_render::gpufx::{FxOp, MaskCoverage};
+    use filmcraft_render::mask::FlatMask;
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter on this runner; skipping");
+        return;
+    };
+    let (w, h) = (160usize, 90usize);
+    let px = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+            [x, y, 0.5 * (1.0 - x), 1.0]
+        })
+        .collect();
+    let below = PlanLayer::new(Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px)), Affine::IDENTITY, 1.0, Blend::Normal);
+    let effect = |id: &str, params: &[(&str, f64)]| {
+        let mut e = filmcraft_project::find_effect(id).unwrap().instance();
+        for (p, v) in params {
+            e.param_mut(p).unwrap().value = ParamValue::Float(*v);
+        }
+        e
+    };
+    let cx = filmcraft_render::effects::FxCtx {
+        t: filmcraft_time::Tick::ZERO,
+        px_scale: 1.0,
+        seconds: 0.0,
+        timecode: "",
+        clip_name: "",
+        project: None,
+        env: None,
+        frame_rate: 24.0,
+        working: filmcraft_color::WorkingSpace::Rec709,
+    };
+    let chain = [effect("invert", &[]), effect("proc_amp", &[("brightness", 15.0)])];
+    let ops: Vec<FxOp> = chain.iter().map(|e| FxOp::eval(e, &cx, w, h).filter(FxOp::gpu_ok).expect("GPU op")).collect();
+    let mask = MaskCoverage::from_flat(
+        w as u32,
+        h as u32,
+        Arc::new(vec![FlatMask {
+            pts: vec![[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
+            kind: MaskKind::Path,
+            inverted: false,
+            feather: 6.0,
+            feather_balance: 0.0,
+            expansion: 0.0,
+            opacity: 0.85,
+            mode: MaskMode::Add,
+        }]),
+    );
+    for (opacity, blend, mask) in
+        [(0.5, Blend::Normal, None), (0.6, Blend::Normal, Some(mask.clone())), (0.75, Blend::Screen, None), (0.65, Blend::Multiply, Some(mask))]
+    {
+        let plan = FramePlan::Composite {
+            width: w,
+            height: h,
+            steps: vec![PlanStep::Layers(vec![below.clone()]), PlanStep::Adjust { ops: ops.clone(), opacity, blend, mask }],
+        };
+        let reference = execute_cpu(&plan);
+        let mut c = GpuCompositor::new(&dev, &q);
+        if c.fx.is_none() {
+            eprintln!("no effect stage on this device; skipping");
+            continue;
+        }
+        let (ew, eh, px) = c.render_export_prepared(&plan, Some(&prepare(&plan))).expect("export render");
+        assert_eq!((ew as usize, eh as usize), (w, h));
+        let worst = px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.02, "flexible adjustment ({opacity}, {blend:?}): max |GPU - CPU| {worst}");
+        assert_eq!(c.gpu_adjustments, 1);
+        assert_eq!(c.cpu_adjustments, 0);
+    }
+}
+
+#[test]
+fn gpu_wipe_and_slide_transitions_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter on this runner; skipping");
+        return;
+    };
+    let (w, h) = (120usize, 80usize);
+    let make_layer = |r: f32, g: f32, b: f32| {
+        let px = (0..w * h)
+            .flat_map(|i| {
+                let u = (i % w) as f32 / w as f32;
+                let v = (i / w) as f32 / h as f32;
+                [r * (0.3 + 0.7 * u), g * (0.3 + 0.7 * v), b, 1.0]
+            })
+            .collect();
+        PlanLayer::new(Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px)), Affine::IDENTITY, 1.0, Blend::Normal)
+    };
+    let a = make_layer(0.9, 0.2, 0.1);
+    let b = make_layer(0.1, 0.4, 0.95);
+    for id in ["slide", "linear_wipe", "soft_wipe", "clock_wipe", "radial_wipe", "iris_round", "iris_box", "iris_diamond", "iris_cross", "barn_doors", "inset"]
+    {
+        let e = filmcraft_project::find_effect(id).unwrap().instance();
+        let plan = FramePlan::Composite {
+            width: w,
+            height: h,
+            steps: vec![PlanStep::Transition { inputs: [vec![a.clone()], vec![b.clone()]], effect: e, progress: 0.42, scale: 1.0 }],
+        };
+        let reference = execute_cpu(&plan);
+        let mut c = GpuCompositor::new(&dev, &q);
+        let (ew, eh, px) = c.render_export_prepared(&plan, Some(&prepare(&plan))).expect("export render");
+        assert_eq!((ew as usize, eh as usize), (w, h));
+        let worst = px.iter().zip(&reference.px).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.025, "transition {id}: max |GPU - CPU| {worst}");
+        assert_eq!(c.gpu_transitions, 1, "{id} should run on GPU");
+        assert_eq!(c.cpu_transitions, 0, "{id} should not fall back to CPU");
+    }
+}
+
+#[test]
+fn hdr_working_spaces_plan_and_composite_on_gpu() {
+    use filmcraft_color::WorkingSpace;
+    use filmcraft_project::{ItemKind, Label, Project, SequenceSettings, TrackKind};
+    use filmcraft_render::plan::{DeviceCaps, plan_frame};
+    use filmcraft_render::{RenderOptions, SourceMap};
+    use filmcraft_time::{FrameRate, Tick, TimeRange};
+
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter on this runner; skipping");
+        return;
+    };
+    for working in [WorkingSpace::Rec2100Pq, WorkingSpace::Rec2100Hlg] {
+        let mut p = Project::new("hdr-gpu");
+        let mut settings = SequenceSettings { width: 96, height: 64, frame_rate: FrameRate::FPS_24, ..Default::default() };
+        settings.color.working = working;
+        settings.color.wide_gamut = true;
+        let seq = p.new_sequence("seq", settings, 1, 0, None);
+        let item =
+            p.add_item("adj", Label::Violet, ItemKind::AdjustmentLayer { width: 96, height: 64, rate: FrameRate::FPS_24, duration: Tick(100_000) }, None);
+        let mut ti = p.make_track_item(item, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, Tick(100_000)), FrameRate::FPS_24).unwrap();
+        ti.effects.insert(0, filmcraft_project::find_effect("invert").unwrap().instance());
+        p.sequence_mut(seq).unwrap().video_tracks[0].items.push(ti);
+        let map = SourceMap::default();
+        let plan = plan_frame(&p, seq, Tick::ZERO, RenderOptions::default(), DeviceCaps::ALL, &map);
+        assert!(matches!(plan, FramePlan::Image(_)), "{working:?} monitor path stays on CPU while export HDR uses GPU effect ops");
+    }
+    let (w, h) = (96usize, 64usize);
+    let px: Vec<f32> = (0..w * h).flat_map(|_| [2.5f32, 1.2, 0.4, 1.0]).collect();
+    let frame = Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px));
+    for working in [WorkingSpace::Rec2100Pq, WorkingSpace::Rec2100Hlg] {
+        let mut lum = filmcraft_project::find_effect("lumetri").unwrap().instance();
+        lum.param_mut("exposure").unwrap().value = filmcraft_project::ParamValue::Float(0.5);
+        let cx = filmcraft_render::effects::FxCtx {
+            t: Tick::ZERO,
+            px_scale: 1.0,
+            seconds: 0.0,
+            timecode: "",
+            clip_name: "",
+            project: None,
+            env: None,
+            frame_rate: 24.0,
+            working,
+        };
+        let op = filmcraft_render::gpufx::FxOp::eval(&lum, &cx, w, h).filter(filmcraft_render::gpufx::FxOp::gpu_ok).expect("HDR lumetri GPU op");
+        let plan = FramePlan::Composite {
+            width: w,
+            height: h,
+            steps: vec![
+                PlanStep::Layers(vec![PlanLayer::new(Arc::clone(&frame), Affine::IDENTITY, 1.0, Blend::Normal)]),
+                PlanStep::Adjust { ops: vec![op], opacity: 1.0, blend: Blend::Normal, mask: None },
+            ],
+        };
+        let reference = execute_cpu(&plan);
+        let mut c = GpuCompositor::new(&dev, &q);
+        let (ew, eh, px) = c.render_export_prepared(&plan, Some(&prepare(&plan))).expect("export render");
+        assert_eq!((ew, eh), (96, 64));
+        let worst = px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.02, "{working:?} HDR GPU vs CPU mismatch: {worst}");
     }
 }
 

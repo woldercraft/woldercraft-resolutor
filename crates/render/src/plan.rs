@@ -101,11 +101,15 @@ pub enum PlanStep {
         scale: f32,
     },
     /// An adjustment layer: `ops` run on the whole canvas of the tracks below, and the result
-    /// replaces it (full frame, opacity 100 %, Normal, no masks: anything else plans the frame on
-    /// the CPU).
+    /// is mixed/composited with `opacity`, `blend`, and optional `mask`.
     Adjust {
         ops: Vec<FxOp>,
+        opacity: f32,
+        blend: Blend,
+        mask: Option<crate::gpufx::MaskCoverage>,
     },
+    /// Convert the composited working-linear frame into the SDR monitor display space.
+    Display(filmcraft_color::ColorPipeline),
 }
 
 /// What the device that composites a plan can run. [`plan_frame`] plans a frame with a step the
@@ -174,11 +178,11 @@ impl PlanStack {
         self.steps.push(PlanStep::Transition { inputs, effect, progress, scale });
     }
 
-    fn push_adjust(&mut self, ops: Vec<FxOp>) {
-        if self.exhausted || ops.is_empty() {
+    fn push_adjust(&mut self, ops: Vec<FxOp>, opacity: f32, blend: Blend, mask: Option<crate::gpufx::MaskCoverage>) {
+        if self.exhausted || (ops.is_empty() && blend == Blend::Normal) {
             return;
         }
-        self.steps.push(PlanStep::Adjust { ops });
+        self.steps.push(PlanStep::Adjust { ops, opacity, blend, mask });
     }
 
     fn into_layers(self, width: usize, height: usize) -> Option<Vec<PlanLayer>> {
@@ -216,7 +220,7 @@ impl FramePlan {
                 .map(|s| match s {
                     PlanStep::Layers(ls) => layers(ls),
                     PlanStep::Transition { inputs, .. } => inputs.iter().map(|ls| layers(ls)).sum(),
-                    PlanStep::Adjust { .. } => 0,
+                    PlanStep::Adjust { .. } | PlanStep::Display(_) => 0,
                 })
                 .sum(),
         }
@@ -233,7 +237,7 @@ impl FramePlan {
                 .map(|s| match s {
                     PlanStep::Layers(ls) => layer_side(ls),
                     PlanStep::Transition { inputs, .. } => inputs.iter().map(|ls| layer_side(ls)).max().unwrap_or(0),
-                    PlanStep::Adjust { .. } => 0,
+                    PlanStep::Adjust { .. } | PlanStep::Display(_) => 0,
                 })
                 .fold((*width).max(*height), usize::max),
         }
@@ -253,13 +257,19 @@ fn simple_transition(id: &str) -> bool {
 /// active effects, or `None` if the clip must fall back to CPU rendering.
 fn gpu_chain_status(project: &Project, seq: &Sequence, item: &TrackItem, opts: RenderOptions) -> Option<bool> {
     let is_media = project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }));
-    if !is_media || item.has_opacity_masks() || item.vfx_graph.as_ref().is_some_and(|vg| vg.requires_dag_eval()) {
+    if !is_media {
         return None;
     }
     if !opts.effects {
-        return Some(false);
+        return Some(item.has_opacity_masks());
     }
-    let mut has_any = false;
+    let mut has_any = item.has_opacity_masks();
+    if let Some(vg) = item.vfx_graph.as_ref().filter(|g| g.requires_dag_eval()) {
+        if !crate::vfx_dag::vfx_graph_gpu_ok(vg) {
+            return None;
+        }
+        has_any = true;
+    }
     if let Some(g) = seq.color_group_of(item.id)
         && (g.pre_clip.has_enabled_nodes() || g.effective_post_clip().has_enabled_nodes())
     {
@@ -280,41 +290,66 @@ fn gpu_chain_status(project: &Project, seq: &Sequence, item: &TrackItem, opts: R
     Some(has_any)
 }
 
-fn eval_clip_gpu_ops(project: &Project, seq: &Sequence, item: &TrackItem, cx: &crate::effects::FxCtx, lw: usize, lh: usize) -> Option<Vec<FxOp>> {
+fn eval_clip_gpu_ops(
+    project: &Project,
+    seq: &Sequence,
+    item: &TrackItem,
+    cx: &crate::effects::FxCtx,
+    lw: usize,
+    lh: usize,
+    run_effects: bool,
+) -> Option<Vec<FxOp>> {
     let mut ops = Vec::new();
-    let grp = seq.color_group_of(item.id);
-    if let Some(g) = grp
-        && g.pre_clip.has_enabled_nodes()
-    {
-        ops.extend(crate::color_graph::compile_color_graph(&g.pre_clip, &project.shared_color_nodes, cx, lw, lh)?);
-    }
-    if let Some(cg) = &item.color_graph {
-        let mut applied_cg = false;
-        for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
-            if !e.enabled {
-                continue;
-            }
-            if e.effect == "lumetri" {
-                if !applied_cg {
-                    ops.extend(crate::color_graph::compile_color_graph(cg, &project.shared_color_nodes, cx, lw, lh)?);
-                    applied_cg = true;
+    if run_effects {
+        let grp = seq.color_group_of(item.id);
+        if let Some(g) = grp
+            && g.pre_clip.has_enabled_nodes()
+        {
+            ops.extend(crate::color_graph::compile_color_graph(&g.pre_clip, &project.shared_color_nodes, cx, lw, lh)?);
+        }
+        if let Some(vg) = item.vfx_graph.as_ref().filter(|g| g.requires_dag_eval()) {
+            let dag = crate::vfx_dag::compile_vfx_graph(vg, cx, lw, lh)?;
+            ops.push(FxOp::VfxDag(Arc::new(dag)));
+        }
+        if let Some(cg) = &item.color_graph {
+            let mut applied_cg = false;
+            for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
+                if !e.enabled {
+                    continue;
                 }
-            } else {
+                if e.effect == "lumetri" {
+                    if !applied_cg {
+                        ops.extend(crate::color_graph::compile_color_graph(cg, &project.shared_color_nodes, cx, lw, lh)?);
+                        applied_cg = true;
+                    }
+                } else {
+                    ops.push(FxOp::eval_masked(e, cx, lw, lh).filter(FxOp::gpu_ok)?);
+                }
+            }
+            if !applied_cg && cg.has_enabled_nodes() {
+                ops.extend(crate::color_graph::compile_color_graph(cg, &project.shared_color_nodes, cx, lw, lh)?);
+            }
+        } else {
+            for e in item.effects.iter().filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
                 ops.push(FxOp::eval_masked(e, cx, lw, lh).filter(FxOp::gpu_ok)?);
             }
         }
-        if !applied_cg && cg.has_enabled_nodes() {
-            ops.extend(crate::color_graph::compile_color_graph(cg, &project.shared_color_nodes, cx, lw, lh)?);
-        }
-    } else {
-        for e in item.effects.iter().filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
-            ops.push(FxOp::eval_masked(e, cx, lw, lh).filter(FxOp::gpu_ok)?);
+        if let Some(g) = grp {
+            let post = g.effective_post_clip();
+            if post.has_enabled_nodes() {
+                ops.extend(crate::color_graph::compile_color_graph(&post, &project.shared_color_nodes, cx, lw, lh)?);
+            }
         }
     }
-    if let Some(g) = grp {
-        let post = g.effective_post_clip();
-        if post.has_enabled_nodes() {
-            ops.extend(crate::color_graph::compile_color_graph(&post, &project.shared_color_nodes, cx, lw, lh)?);
+    if let Some(op_fx) = item.effect("opacity").filter(|e| e.enabled && !e.masks.is_empty()) {
+        let flat = crate::mask::prepare(&op_fx.masks, cx.t, cx.px_scale);
+        if flat.iter().any(|m| m.mode != filmcraft_project::MaskMode::None) {
+            let mask = crate::gpufx::MaskCoverage::from_flat(lw as u32, lh as u32, Arc::new(flat));
+            if mask.is_finite() {
+                ops.push(FxOp::OpacityMask(mask));
+            } else {
+                return None;
+            }
         }
     }
     Some(ops)
@@ -353,7 +388,7 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
     push_tracks(Scene { project, seq, t, opts, caps, sources, nest: 0 }, &mut layers);
     if opts.effects && seq.timeline_color.has_enabled_nodes() && !layers.exhausted && !layers.cpu_only {
         match timeline_color_ops(project, seq, t, opts.scale, caps) {
-            Some(ops) if !ops.is_empty() => layers.push_adjust(ops),
+            Some(ops) if !ops.is_empty() => layers.push_adjust(ops, 1.0, Blend::Normal, None),
             Some(_) => {}
             None => layers.cpu_only = true,
         }
@@ -374,7 +409,20 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
     if layers.exhausted {
         return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
     }
-    layers.finish(w, h)
+    let plan = layers.finish(w, h);
+    if !seq.settings.color.is_plain() && !crate::colorman::display_is_identity(&seq.settings.color) {
+        return match plan {
+            FramePlan::Layers { width, height, layers } => {
+                FramePlan::Composite { width, height, steps: vec![PlanStep::Layers(layers), PlanStep::Display(seq.settings.color)] }
+            }
+            FramePlan::Composite { width, height, mut steps } => {
+                steps.push(PlanStep::Display(seq.settings.color));
+                FramePlan::Composite { width, height, steps }
+            }
+            other => other,
+        };
+    }
+    plan
 }
 
 /// Whether [`plan_frame`] hands the frame at `t` back as one CPU image ([`FramePlan::Image`]) for
@@ -384,33 +432,30 @@ pub fn is_cpu_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOpti
     project.sequence(seq_id).is_none_or(|seq| whole_frame_on_cpu(project, seq, t, opts.scale, caps))
 }
 
-/// The frames [`plan_frame`] does not plan: an HDR / wide-gamut sequence composites and converts
-/// on the CPU, and so does a frame with an adjustment layer the device (`caps`) can't run or a
-/// complex transition anywhere at `t` (whole-frame fallback).
+/// The frames [`plan_frame`] does not plan: a frame with an adjustment layer the device (`caps`)
+/// can't run or a complex transition anywhere at `t` (whole-frame fallback).
 fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, caps: DeviceCaps) -> bool {
-    !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
+    !layered_at(project, seq, t, scale, caps)
 }
 
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {
     project.item(it.item).is_some_and(|p| matches!(p.kind, ItemKind::AdjustmentLayer { .. }))
 }
 
-/// The ops of an adjustment layer that can be a [`PlanStep::Adjust`] at `t` and render `scale` on
-/// a device that runs `caps`: the device adjusts a frame of this size, and the layer is opaque,
-/// Normal, unmasked, covering the whole frame, with every enabled standard effect unmasked and
-/// evaluating to an op the GPU runs (at the frame's size, as `adjustment_layer` applies them on the
-/// CPU). None sends the frame to the CPU. [`layered_at`] and [`push_adjustment`] both ask this, so
-/// [`is_cpu_frame`] knows which frames plan as one CPU image.
-fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, scale: f32, caps: DeviceCaps) -> Option<Vec<FxOp>> {
+/// The ops, opacity, blend mode, and optional opacity mask of an adjustment layer that can be a
+/// [`PlanStep::Adjust`] at `t` and render `scale` on a device that runs `caps`.
+fn adjustment_ops(
+    project: &Project,
+    seq: &Sequence,
+    it: &TrackItem,
+    t: Tick,
+    scale: f32,
+    caps: DeviceCaps,
+) -> Option<(Vec<FxOp>, f32, Blend, Option<crate::gpufx::MaskCoverage>)> {
     let mt = it.effect_time_at(t);
     let (op, bl) = crate::opacity_blend(it, mt);
     let (w, h) = output_size(seq, scale);
-    if !caps.adjusts(w, h)
-        || op < 1.0 - 1e-6
-        || bl != Blend::Normal
-        || it.has_opacity_masks()
-        || !crate::adjustment_covers_output(seq, it, project, mt, scale, w, h)
-    {
+    if !caps.adjusts(w, h) || !crate::adjustment_covers_output(seq, it, project, mt, scale, w, h) {
         return None;
     }
     let cx = crate::effects::FxCtx {
@@ -424,14 +469,30 @@ fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, sc
         frame_rate: seq.settings.frame_rate.as_f64(),
         working: seq.settings.color.working,
     };
-    it.effects
+    let ops: Vec<FxOp> = it
+        .effects
         .iter()
         .filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic))
         .map(|e| {
             let gpu = crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str());
             if gpu { FxOp::eval_masked(e, &cx, w, h).filter(FxOp::gpu_ok) } else { None }
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    let mask = if let Some(op_fx) = it.effect("opacity").filter(|e| e.enabled && !e.masks.is_empty()) {
+        let flat = crate::mask::prepare(&op_fx.masks, mt, scale);
+        if flat.iter().any(|m| m.mode != filmcraft_project::MaskMode::None) {
+            let m = crate::gpufx::MaskCoverage::from_flat(w as u32, h as u32, Arc::new(flat));
+            if !m.is_finite() {
+                return None;
+            }
+            Some(m)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((ops, op, bl, mask))
 }
 
 /// Whether the frame of `seq` at `t` and render `scale` can be planned as layers for a device that
@@ -447,8 +508,11 @@ pub(crate) fn layered_at(project: &Project, seq: &Sequence, t: Tick, scale: f32,
         if !tr.enabled {
             continue;
         }
+        if tr.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic)) {
+            return false;
+        }
         if let Some(trn) = tr.transitions.iter().find(|x| x.range().contains(t)) {
-            if !simple_transition(&trn.effect.effect) && trn.effect.effect != "push" {
+            if !simple_transition(&trn.effect.effect) && !crate::transitions::gpu_supports(&trn.effect.effect) {
                 return false;
             }
             if [trn.from, trn.to].into_iter().flatten().filter_map(|c| tr.item(c)).any(adjustment) {
@@ -471,7 +535,7 @@ pub(crate) fn layered_at(project: &Project, seq: &Sequence, t: Tick, scale: f32,
 /// already then).
 fn push_adjustment(sc: Scene, item: &TrackItem, out: &mut PlanStack) {
     match adjustment_ops(sc.project, sc.seq, item, sc.t, sc.opts.scale, sc.caps) {
-        Some(ops) => out.push_adjust(ops),
+        Some((ops, opacity, blend, mask)) => out.push_adjust(ops, opacity, blend, mask),
         None => out.cpu_only = true,
     }
 }
@@ -692,7 +756,7 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                 frame_rate: seq.settings.frame_rate.as_f64(),
                 working: seq.settings.color.working,
             };
-            if let Some(ops) = eval_clip_gpu_ops(project, seq, item, &cx, lw, lh) {
+            if let Some(ops) = eval_clip_gpu_ops(project, seq, item, &cx, lw, lh, opts.effects) {
                 let m = Affine::scale(opts.scale as f64, opts.scale as f64)
                     .then_apply(&motion)
                     .then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
@@ -774,11 +838,27 @@ pub fn execute_cpu(plan: &FramePlan) -> crate::Image {
                         let mixed = crate::transitions::apply_scaled(effect, &a, &b, *progress, *scale);
                         crate::blend::composite(&mut canvas, &mixed, 1.0, Blend::Normal);
                     }
-                    PlanStep::Adjust { ops } => {
-                        for op in ops {
-                            op.apply(&mut canvas);
+                    PlanStep::Adjust { ops, opacity, blend, mask } => {
+                        if *blend == Blend::Normal {
+                            if *opacity >= 1.0 - 1e-6 && mask.is_none() {
+                                for op in ops {
+                                    op.apply(&mut canvas);
+                                }
+                            } else {
+                                FxOp::AdjustMix { inner: ops.clone(), opacity: *opacity, mask: mask.clone() }.apply(&mut canvas);
+                            }
+                        } else {
+                            let mut adj = canvas.clone();
+                            for op in ops {
+                                op.apply(&mut adj);
+                            }
+                            if let Some(m) = mask.as_ref().filter(|m| m.is_valid_for(adj.w as u32, adj.h as u32)) {
+                                crate::mask::scale_by(&mut adj, &m.resolve_cov());
+                            }
+                            crate::blend::composite(&mut canvas, &adj, *opacity, *blend);
                         }
                     }
+                    PlanStep::Display(pipe) => crate::colorman::to_display(&mut canvas, pipe),
                 }
             }
             canvas
