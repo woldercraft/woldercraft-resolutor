@@ -225,13 +225,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     // Scrollable horizontal clips strip with adaptive 16:9 sizing
     let strip_rect = Rect::from_min_max(pos2(rect.min.x, rect.min.y + header_h), rect.max);
-    let avail_h = (strip_rect.height() - 10.0).max(52.0);
-    let banner_h = 16.0;
-    let footer_h = 16.0;
-    let thumb_h = (avail_h - banner_h - footer_h - 6.0).clamp(24.0, 96.0);
+    let avail_h = (strip_rect.height() - 4.0).max(36.0);
+    let banner_h = 13.0;
+    let footer_h = 13.0;
+    let thumb_h = (avail_h - banner_h - footer_h - 4.0).clamp(10.0, 96.0);
     let thumb_w = (thumb_h * 16.0 / 9.0).clamp(76.0, 172.0);
     let card_w = thumb_w + 8.0;
-    let card_h = banner_h + thumb_h + footer_h + 6.0;
+    let card_h = (banner_h + thumb_h + footer_h + 4.0).min(avail_h);
 
     let playhead = app.session.playhead();
     let project = app.session.project.clone();

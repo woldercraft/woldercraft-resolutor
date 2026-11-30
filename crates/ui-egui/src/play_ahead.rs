@@ -133,9 +133,15 @@ where
     let ring = Arc::new(Ring::new(lead * ch));
     let mut block = vec![0.0; BLOCK_FRAMES * ch];
     let mut initial_cursor = start;
-    mix(initial_cursor, &mut block, ch);
-    ring.push(&block);
-    initial_cursor += BLOCK_FRAMES as i64;
+    for _ in 0..3 {
+        if ring.len() + block.len() > lead * ch {
+            break;
+        }
+        block.fill(0.0);
+        mix(initial_cursor, &mut block, ch);
+        ring.push(&block);
+        initial_cursor += BLOCK_FRAMES as i64;
+    }
     // Frames the callback played as silence that the mixer has not skipped yet.
     let skip = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));

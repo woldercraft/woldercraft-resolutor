@@ -33,7 +33,8 @@ pub fn demo_session() -> Session {
 
 /// The usual harness: a 1600×980 window that may take up to 10 000 steps to settle.
 pub fn builder() -> HarnessBuilder<FilmcraftApp> {
-    Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_max_steps(10_000)
+    let b = Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_max_steps(10_000);
+    if !filmcraft_ui_egui::i18n::chinese_font_available() || !filmcraft_ui_egui::i18n::korean_font_available() { b.allow_missing_glyphs() } else { b }
 }
 
 /// `FILMCRAFT_UI_SNAPSHOT_DIR`: where tests write PNGs of the window (off by default).

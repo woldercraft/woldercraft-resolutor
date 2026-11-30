@@ -264,9 +264,11 @@ fn transform_effect_handles_and_double_click_selection() {
     d.exec("effects.apply", json!({"clips": [clip], "effect": "transform"}));
     d.exec("effects.setParam", json!({"clip": clip, "effect": "transform", "param": "scale_height", "value": 50.0}));
     d.frames(2);
-    // fold the fixed effects so the Transform header is on screen
-    for fx in ["motion", "opacity", "time_remap"] {
-        d.click(&format!("effectControls.effect.{fx}.twirl"));
+    // fold the fixed effects if open so the Transform header is on screen
+    if d.find("effectControls.motion.position.stopwatch").is_some() {
+        for fx in ["motion", "opacity", "time_remap"] {
+            d.click(&format!("effectControls.effect.{fx}.twirl"));
+        }
     }
     d.click("effectControls.effect.transform");
     assert_eq!(d.selected_effect(), json!({"clip": clip, "effect": "transform", "instance": 0}));
@@ -443,8 +445,10 @@ fn backspace_in_effect_controls_removes_the_selected_effect_not_the_clip() {
     let (clip, _) = d.first_clip();
     d.exec("effects.apply", json!({"clips": [clip], "effect": "transform"}));
     d.frames(2);
-    for fx in ["motion", "opacity", "time_remap"] {
-        d.click(&format!("effectControls.effect.{fx}.twirl"));
+    if d.find("effectControls.motion.position.stopwatch").is_some() {
+        for fx in ["motion", "opacity", "time_remap"] {
+            d.click(&format!("effectControls.effect.{fx}.twirl"));
+        }
     }
     d.click("effectControls.effect.transform");
     assert_eq!(d.app().ui.focused, filmcraft_ui_egui::dock::PanelKind::EffectControls, "the click focused Effect Controls");
@@ -470,8 +474,10 @@ fn backspace_in_effect_controls_removes_the_selected_mask_not_the_clip() {
     let (clip, _) = d.first_clip();
     d.exec("effects.apply", json!({"clips": [clip], "effect": "transform"}));
     d.frames(2);
-    for fx in ["motion", "opacity", "time_remap"] {
-        d.click(&format!("effectControls.effect.{fx}.twirl"));
+    if d.find("effectControls.motion.position.stopwatch").is_some() {
+        for fx in ["motion", "opacity", "time_remap"] {
+            d.click(&format!("effectControls.effect.{fx}.twirl"));
+        }
     }
     d.click("effectControls.effect.transform");
     assert_eq!(d.app().ui.focused, filmcraft_ui_egui::dock::PanelKind::EffectControls, "the click focused Effect Controls");
@@ -509,8 +515,10 @@ fn clear_keys_in_effect_controls_never_fall_through_to_the_clip() {
     };
     d.exec("effects.apply", json!({"clips": [clip], "effect": "transform"}));
     d.frames(2);
-    for fx in ["motion", "opacity", "time_remap"] {
-        d.click(&format!("effectControls.effect.{fx}.twirl"));
+    if d.find("effectControls.motion.position.stopwatch").is_some() {
+        for fx in ["motion", "opacity", "time_remap"] {
+            d.click(&format!("effectControls.effect.{fx}.twirl"));
+        }
     }
     let base = effects(&mut d).unwrap() - 1;
     let keys = ["Backspace", "Delete", "Shift+Delete", "Shift+Backspace"];

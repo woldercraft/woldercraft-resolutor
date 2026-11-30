@@ -873,8 +873,8 @@ fn lumetri_primaries_wheels_and_controls_fit_inside_panel_at_1080p() {
         d.frames(4);
 
         let check_fit = |d: &mut Driver, tag: &str| {
-            let menu_lumetri = d.element("panel.menu.LumetriColor").expect("LumetriColor panel menu");
-            let panel_right = menu_lumetri[0] as f64 + menu_lumetri[2] as f64;
+            let panel_lumetri = d.element("panel.LumetriColor").expect("LumetriColor panel");
+            let panel_right = panel_lumetri[0] as f64 + panel_lumetri[2] as f64;
             let elems = d.ok("ui.elements", json!({"prefix": "lumetri."}));
             let arr = elems.as_array().unwrap();
             for id in [

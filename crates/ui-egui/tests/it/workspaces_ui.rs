@@ -119,6 +119,7 @@ fn save_switch_reset_rename_delete_and_restart() {
             "Cutting",
             "Editing",
             "Effects",
+            "Effects (Premiere)",
             "Learning",
             "Lined Script",
             "Review",

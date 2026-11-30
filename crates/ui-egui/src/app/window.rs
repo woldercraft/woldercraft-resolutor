@@ -178,21 +178,9 @@ impl FilmcraftApp {
             }
             return;
         }
-        let Ok(entry) = dock::SavedWorkspace::new(&self.ui.workspace, &self.ui.dock) else {
-            return;
-        };
-        let mut next = self.workspaces.clone();
-        match next.saved.iter_mut().find(|s| s.name == self.ui.workspace) {
-            Some(s) => *s = entry,
-            None => next.saved.push(entry),
-        }
-        next.current = self.ui.workspace.clone();
-        if let Err(e) = self.set_workspaces(next) {
-            self.ui.status = e;
-        } else {
-            self.last_saved_dock = Some((save_key, self.ui.dock.clone()));
-            self.dock_dirty_since = None;
-        }
+        self.remember_layout();
+        self.last_saved_dock = Some((save_key, self.ui.dock.clone()));
+        self.dock_dirty_since = None;
     }
 
     /// Debounced auto-save of layout changes (~1s after the user stops dragging/resizing).

@@ -185,16 +185,16 @@ impl FilmcraftApp {
             // it had then. When it names no workspace (a damaged or edited file) and a layout is
             // remembered, nothing is remembered this session: the default layout must not replace it.
             if let Some(w) = dock::find(&self.workspaces, &self.workspaces.current) {
-                self.workspace_restored = true;
                 self.set_workspace(&w);
                 self.restore_remembered_layout(&w);
+                self.workspace_restored = true;
             } else if self.workspaces.last.is_none() {
                 self.workspace_restored = true;
             }
             if let Some(preset) = dock::find_preset(&self.header_presets, &self.header_presets.current) {
+                self.workspace_restored = true;
                 self.apply_header_preset(&preset);
             }
-            self.workspace_restored = true;
             let save_key = if self.ui.active_preset.is_empty() { self.ui.workspace.clone() } else { format!("preset:{}", self.ui.active_preset) };
             self.last_saved_dock = Some((save_key, self.ui.dock.clone()));
         }

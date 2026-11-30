@@ -86,7 +86,8 @@ pub(crate) fn lut_menu(
             pick = Some(LutPick::Browse);
         }
     });
-    (r.response.rect, pick)
+    let resp = crate::widgets::accessible_name(r.response, if input { tl!("Input LUT") } else { tl!("Look LUT") });
+    (resp.rect, pick)
 }
 
 /// Color Match: reference frame (sequence timecode), Face Detection (skin-tone protection),

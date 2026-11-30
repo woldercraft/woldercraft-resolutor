@@ -91,6 +91,9 @@ fn the_hex_field_takes_typing_a_character_at_a_time() {
 
     let before = d.rgb(clip, "ultra_key", "key_color");
     let alpha = d.color(clip, "ultra_key", "key_color")[3];
+    if d.find("effectControls.ultra_key.key_color.hex").is_none() {
+        d.click("effectControls.effect.ultra_key.twirl");
+    }
     d.reveal("effectControls.ultra_key.key_color.hex", "panel.EffectControls");
     d.click("effectControls.ultra_key.key_color.hex");
     d.ok("ui.key", json!({"key": "Cmd+A"}));
@@ -137,6 +140,9 @@ fn the_picker_opens_on_the_parameter_read_as_srgb() {
     let (mut d, clip) = Driver::demo();
     d.exec("effects.apply", json!({"clips": [clip], "effect": "ultra_key"}));
     d.frames(3);
+    if d.find("effectControls.ultra_key.key_color.swatch").is_none() {
+        d.click("effectControls.effect.ultra_key.twirl");
+    }
     d.reveal("effectControls.ultra_key.key_color.swatch", "panel.EffectControls");
     d.click("effectControls.ultra_key.key_color.swatch");
     let shown = d.popup_text();
@@ -155,6 +161,16 @@ fn every_keying_effect_with_a_color_parameter_has_the_field() {
         d.exec("effects.apply", json!({"clips": [clip], "effect": effect}));
         d.frames(3);
         let id = format!("effectControls.{effect}.{param}.hex");
+        let twirl = format!("effectControls.effect.{effect}.twirl");
+        let expanded = d.find(&id).is_none();
+        if expanded {
+            d.reveal(&twirl, "panel.EffectControls");
+            d.click(&twirl);
+        }
         assert!(d.find(&id).is_some(), "no hex field for {effect}.{param}");
+        if expanded {
+            d.reveal(&twirl, "panel.EffectControls");
+            d.click(&twirl);
+        }
     }
 }

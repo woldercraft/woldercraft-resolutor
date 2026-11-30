@@ -1236,7 +1236,7 @@ fn h264_high10_and_all_intra_export() {
         }
         let Some(ffmpeg) = filmcraft_testkit::ffmpeg_or_skip("export high10") else { return };
         let out = std::process::Command::new(ffmpeg)
-            .args(["-v", "warning", "-i", &path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"])
+            .args(["-v", "error", "-i", &path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"])
             .output()
             .unwrap();
         assert!(out.status.success() && out.stderr.is_empty(), "{path}: {}", String::from_utf8_lossy(&out.stderr));

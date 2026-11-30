@@ -244,9 +244,19 @@ fn escape_keeps_delayed_guide_releases_from_adding_moving_or_removing() {
 #[test]
 fn escape_cancels_dragging_an_effect_onto_a_clip() {
     let mut d = Driver::demo();
+    d.app().ui.effects_search = "ec.blur.gaussian".to_string();
     d.ok("ui.panel.show", json!({"panel": "Effects"}));
+    d.frames(2);
     let effects = d.ok("ui.elements", json!({"prefix": "effects.item."}));
-    let id = effects.as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).find(|i| i.matches('.').count() == 2).expect("an effect").to_string();
+    let id = effects
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .find(|i| *i == "effects.item.ec.blur.gaussian" || *i == "effects.item.gaussian_blur")
+        .or_else(|| effects.as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).find(|i| i.matches('.').count() == 2))
+        .expect("an effect")
+        .to_string();
     let from = centre(d.rect(&id));
     let clip = d.harness.state().session.active_sequence().unwrap().video_tracks[0].items[0].id;
     let to = centre(d.rect(&format!("timeline.clip.{}", clip.0)));
@@ -254,6 +264,7 @@ fn escape_cancels_dragging_an_effect_onto_a_clip() {
     d.drag(from, to, true);
     assert_eq!(d.project(), before, "no effect was applied");
     assert_eq!(d.undo_len(), undo);
+    let from = centre(d.rect(&id));
     d.drag(from, to, false);
     assert_ne!(d.project(), before, "without Escape the same drag applies {id}");
 }

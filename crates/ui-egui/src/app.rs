@@ -602,7 +602,9 @@ impl eframe::App for FilmcraftApp {
     /// state, shut the session down so its recovery journal is flushed or removed, and start an
     /// update that waits for the exit.
     fn on_exit(&mut self) {
-        self.save_current_workspace();
+        if !self.ui.active_preset.is_empty() {
+            self.save_current_workspace();
+        }
         self.remember_layout();
         // Late screenshot callbacks now find a dropped slot and write nothing; clients get one error.
         capture::cancel_all(self);

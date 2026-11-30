@@ -53,7 +53,7 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
         ("Reveal Nested Sequence", "sequence.revealNested"),
         ("Multi-Camera", "clip.multicam"),
     ],
-    &[("Label", "edit.label")],
+    &[("Label", "edit.label"), ("Reveal in Project", "clip.revealInProject")],
     &[("Add Marker", "markers.add")],
     &[
         ("Speed/Duration…", "clip.speedDuration"),
@@ -71,7 +71,7 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
         ("Fit to frame", "clip.fitToFrame"),
         ("Fill frame", "clip.fillFrame"),
     ],
-    &[("Reveal in Project", "clip.revealInProject"), ("Join Through Edits", "sequence.joinThroughEdits")],
+    &[("Join Through Edits", "sequence.joinThroughEdits")],
 ];
 
 /// The cut right-clicked on a track (#219): the clip ending there and the clip starting there,

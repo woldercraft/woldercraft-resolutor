@@ -33,6 +33,16 @@ const KOREAN_PREFERRED: &[&str] = &["Malgun Gothic", "Apple SD Gothic Neo", "Not
 const THAI_SAMPLE: &str = "ภาพถ่ายภาษาไทย";
 const THAI_PREFERRED: &[&str] = &["Noto Sans Thai", "Thonburi", "Leelawadee UI", "Leelawadee", "Tahoma", "Sarabun", "Noto Sans Thai UI"];
 
+// Geometric triangles used in category breadcrumbs and dropdowns (`▸`, `▾`) missing from Inter.
+const SYMBOLS_SAMPLE: &str = "▸▾▴◂";
+const SYMBOLS_PREFERRED: &[&str] = &["DejaVu Sans", "Noto Sans Symbols 2", "Segoe UI Symbol", "Apple Symbols"];
+const SYMBOLS_FACE: &str = "system-symbols";
+
+fn symbols_font() -> Option<Arc<FontData>> {
+    static FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+    FONT.get_or_init(|| find_system_font(SYMBOLS_SAMPLE, SYMBOLS_PREFERRED)).clone()
+}
+
 fn system_font() -> Option<Arc<FontData>> {
     static FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
     FONT.get_or_init(|| find_system_font(SAMPLE, PREFERRED)).clone()
@@ -104,6 +114,12 @@ pub(crate) fn install(fonts: &mut FontDefinitions) {
         }
     }
     install_thai(fonts);
+    if let Some(font) = symbols_font() {
+        fonts.font_data.insert(SYMBOLS_FACE.into(), font);
+        for stack in fonts.families.values_mut() {
+            stack.push(SYMBOLS_FACE.into());
+        }
+    }
 }
 
 /// Thai letters are in no other UI font, so the faces go last; craft-fonts first, else one

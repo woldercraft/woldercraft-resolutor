@@ -64,7 +64,7 @@ fn v0(m: &Value, i: usize) -> (f64, f64) {
 #[test]
 fn create_and_edit_masks_on_the_monitor() {
     let mut d = Driver::demo();
-    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.ok("ui.set", json!({"workspace": "Effects (Premiere)"}));
     let seq = d.exec("sequence.inspect", json!({}));
     let clip = &seq["video"][0]["items"][0];
     let (id, start, dur) = (clip["clip"].as_u64().unwrap(), clip["start"].as_i64().unwrap(), clip["duration"].as_i64().unwrap());
@@ -359,7 +359,7 @@ fn deleting_a_vertex_drops_the_vertex_selection() {
 #[test]
 fn shift_constrains_pen_mask_segments_to_45_degrees() {
     let mut d = Driver::demo();
-    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.ok("ui.set", json!({"workspace": "Effects (Premiere)"}));
     let seq = d.exec("sequence.inspect", json!({}));
     let clip = &seq["video"][0]["items"][0];
     let (id, start, dur) = (clip["clip"].as_u64().unwrap(), clip["start"].as_i64().unwrap(), clip["duration"].as_i64().unwrap());
@@ -402,7 +402,7 @@ fn shift_constrains_pen_mask_segments_to_45_degrees() {
 #[test]
 fn marker_dialog_escape_does_not_discard_an_unfinished_pen_mask() {
     let mut d = Driver::demo();
-    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.ok("ui.set", json!({"workspace": "Effects (Premiere)"}));
     let seq = d.exec("sequence.inspect", json!({}));
     let clip = &seq["video"][0]["items"][0];
     let (id, start, dur) = (clip["clip"].as_u64().unwrap(), clip["start"].as_i64().unwrap(), clip["duration"].as_i64().unwrap());
@@ -412,6 +412,10 @@ fn marker_dialog_escape_does_not_discard_an_unfinished_pen_mask() {
     let marker_time = filmcraft_time::Tick::from_seconds_f64(2.0).0;
     let marker = d.exec("markers.add", json!({"time": marker_time, "name": "Mask draft"}))["marker"].as_u64().unwrap();
     d.frames(3);
+    if !d.has("effectControls.opacity.mask.pen") {
+        d.ok("ui.click", json!({"id": "effectControls.effect.opacity.twirl"}));
+        d.frames(2);
+    }
     d.ok("ui.click", json!({"id": "effectControls.opacity.mask.pen"}));
     d.frames(2);
     let pic = d.rect("program.picture");
@@ -451,7 +455,7 @@ fn marker_dialog_escape_does_not_discard_an_unfinished_pen_mask() {
 #[test]
 fn delete_and_undo_take_back_the_last_pen_point() {
     let mut d = Driver::demo();
-    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.ok("ui.set", json!({"workspace": "Effects (Premiere)"}));
     let seq = d.exec("sequence.inspect", json!({}));
     let clip = &seq["video"][0]["items"][0];
     let (id, start, dur) = (clip["clip"].as_u64().unwrap(), clip["start"].as_i64().unwrap(), clip["duration"].as_i64().unwrap());

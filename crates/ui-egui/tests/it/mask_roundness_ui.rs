@@ -65,12 +65,16 @@ fn roundness_handle_rounds_mask_corners_in_one_undo_step() {
     let (x, y) = (p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
     assert!((x - 480.0).abs() < 1e-6 && y > 270.0 + 10.0, "fillet start ({x}, {y})");
     d.shot("mask-rounded-corners");
-    // the rounded corners are no longer sharp: the handle is gone
+    // Resolutor keeps corner roundness non-destructive: the handle remains and moves inward
     d.frames(2);
-    assert!(!d.has("program.mask.roundness"));
+    assert!(d.has("program.mask.roundness"));
+    let rounded_handle = d.center("program.mask.roundness");
+    assert!(rounded_handle.0 > handle.0 && rounded_handle.1 > handle.1, "rounded handle {rounded_handle:?} should move inward from {handle:?}");
 
     d.exec("edit.undo", json!({}));
     d.frames(2);
     assert_eq!(vertex_count(&d.masks()[1]), 4);
     assert!(d.has("program.mask.roundness"));
+    let undone_handle = d.center("program.mask.roundness");
+    assert!((undone_handle.0 - handle.0).abs() < 1.0 && (undone_handle.1 - handle.1).abs() < 1.0);
 }
