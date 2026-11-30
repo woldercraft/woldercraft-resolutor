@@ -19,6 +19,9 @@ chrono = { workspace = true }
 tempfile = "3"
 miniz_oxide = "0.9"
 web-time = "1"
+craft-cms = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-exr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 
 [dev-dependencies]
 proptest = { workspace = true }

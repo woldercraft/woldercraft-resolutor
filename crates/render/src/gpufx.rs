@@ -1516,7 +1516,8 @@ impl FxOp {
                 FxOp::Offset { dx: dx.rem_euclid(w.max(1) as f64) as f32, dy: dy.rem_euclid(h.max(1) as f64) as f32, blend: f(e, "blend", cx) / 100.0 }
             }
             "ec.distort.turbulentdisplace" => {
-                let amount = f(e, "amount", cx) * cx.px_scale;
+                let raw_amount = f(e, "amount", cx) * cx.px_scale;
+                let amount = if raw_amount.is_finite() { raw_amount.clamp(-16_777_216.0, 16_777_216.0) } else { 0.0 };
                 let resize = e.param("resizeLayer").and_then(|p| p.value.as_bool()).unwrap_or(false);
                 if resize && amount.abs() >= 1e-6 {
                     return None;

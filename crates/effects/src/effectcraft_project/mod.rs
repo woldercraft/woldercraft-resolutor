@@ -4,6 +4,7 @@
 //! ([`props`]). Compositions, and each layer within them ([`Layers`]), sit behind `Arc` so undo
 //! snapshots share everything that did not change.
 
+pub mod ae_order;
 pub mod build;
 pub mod essential;
 mod file_check;
@@ -37,7 +38,9 @@ mod reach;
 mod settings;
 
 pub use comp::{Comp, Guide, Renderer, Resolution};
-pub use footage::{AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin};
+pub use footage::{
+    AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, PCRAFT_MAX_INPUT, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin,
+};
 pub use item::NO_LAYER;
 pub use item::{Heard, Item, ItemId, ItemKind, LayerId};
 pub use layer::{
