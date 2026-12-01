@@ -703,21 +703,34 @@ impl FilmPanels<'_> {
 }
 
 impl DockPanels<PanelKind> for FilmPanels<'_> {
-    fn body(&mut self, panel: &PanelKind, ui: &mut egui::Ui, cx: &mut BodyCx<'_>) {
+    fn body(&mut self, panel: &PanelKind, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
         crate::framework::app_style(ui);
         let t = self.tokens;
-        let rect = ui.max_rect();
+        let padded = ui.max_rect();
+        // `DockArea` applies `Pad::Regular` to `WindowKind::Tool` panels while keeping `Document`
+        // viewers edge-to-edge; expand back to the group's inner bounds (inset 1 px from its outer
+        // frame) so every panel and its focus outline sit flush edge-to-edge as before the upgrade.
+        let pad = if matches!(panel, PanelKind::Program | PanelKind::Source | PanelKind::ReferenceMonitor | PanelKind::LumetriScopes) {
+            0.0
+        } else {
+            craft_theme::sizes::builtin(craft_theme::Size::default()).base.space.pad.regular
+        };
+        let full = padded.expand(pad);
+        let rect = Rect::from_min_max(
+            egui::pos2(full.min.x + 1.0, full.min.y),
+            egui::pos2((full.max.x - 1.0).max(full.min.x + 1.0), (full.max.y - 1.0).max(full.min.y)),
+        );
         // The dock area also measures a group in an invisible sizing pass of the same frame. The
         // body fills its frame either way; only the shown pass draws the panel, registers its
         // automation elements and acts on input.
         if ui.is_sizing_pass() {
-            ui.allocate_rect(rect, Sense::hover());
+            ui.allocate_rect(padded, Sense::hover());
             return;
         }
         // Every panel sits on FilmCraft's own panel background in each theme (`Tokens::panel_bg`,
         // the dock background production gave its bodies), under the panel's content; the dock's
         // frame, tabs and header around it stay the dock's.
-        ui.painter().rect_filled(rect.union(cx.rect), 0.0, t.panel_bg);
+        ui.painter().rect_filled(full, 0.0, t.panel_bg);
         self.block_native(ui);
         self.bodies.push((*panel, rect, ui.layer_id()));
         // A panel in its own OS window draws in that window's coordinates: its automation
@@ -748,7 +761,7 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
         }
         self.app.auto.viewport = egui::ViewportId::ROOT;
         // The body fills its frame; allocating it lets a floated panel take its full size.
-        ui.allocate_rect(rect, Sense::hover());
+        ui.allocate_rect(padded, Sense::hover());
         // Painted after the body so child backgrounds cannot hide the focus outline (#1075).
         if self.app.ui.focused == *panel {
             ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, t.focus), StrokeKind::Inside);

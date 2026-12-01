@@ -381,46 +381,32 @@ impl Tokens {
         use craft_theme::{ColorToken, ContrastIntent, ModePins, ModeSeeds, Pins, Rgba, Seeds, Status, ThemeDef, ThemeId, Variants};
 
         let rgba = |c: Color32| Rgba::rgb(c.r(), c.g(), c.b()).with_alpha(c.a());
-        let (chrome, raised, border, divider, grip) = match self.kind {
-            ThemeKind::Dark => (
-                Color32::from_rgb(0x13, 0x13, 0x13),
-                self.control_surface,
-                if accessible_contrast { self.field_border } else { Color32::from_rgb(0x24, 0x24, 0x24) },
-                if accessible_contrast { self.separator } else { Color32::from_rgb(0x24, 0x24, 0x24) },
-                Color32::from_rgb(0x3a, 0x3a, 0x3a),
-            ),
-            ThemeKind::Medium => (
-                Color32::from_rgb(0x25, 0x25, 0x25),
-                Color32::from_rgb(0x3a, 0x3a, 0x3a),
-                if accessible_contrast { self.field_border } else { Color32::from_rgb(0x26, 0x26, 0x26) },
-                if accessible_contrast { self.separator } else { Color32::from_rgb(0x26, 0x26, 0x26) },
-                Color32::from_rgb(0x4e, 0x4e, 0x4e),
-            ),
-            ThemeKind::Light => (
-                self.header_bg,
-                Color32::from_rgb(0xf4, 0xf4, 0xf4),
-                if accessible_contrast { self.field_border } else { Color32::from_rgb(0xc4, 0xc4, 0xc4) },
-                self.separator,
-                Color32::from_rgb(0x9a, 0x9a, 0x9a),
-            ),
+        let (raised, grip) = match self.kind {
+            ThemeKind::Dark => (self.control_surface, Color32::from_rgb(0x3a, 0x3a, 0x3a)),
+            ThemeKind::Medium => (Color32::from_rgb(0x3a, 0x3a, 0x3a), Color32::from_rgb(0x4e, 0x4e, 0x4e)),
+            ThemeKind::Light => (Color32::from_rgb(0xf4, 0xf4, 0xf4), Color32::from_rgb(0x9a, 0x9a, 0x9a)),
         };
+        let border = if accessible_contrast { self.field_border } else { self.app_bg };
         let pins = Pins::from_iter([
-            (ColorToken::SurfaceBackground, rgba(self.app_bg)),
+            // DockGroup fills its tab-strip header with `SurfaceKind::Background`; matching `tab_bg`
+            // keeps the tab bar uniform with the panel body just like the pre-upgrade DockStyle,
+            // while SplitArea stays transparent over the window's `app_bg` gutter.
+            (ColorToken::SurfaceBackground, rgba(self.tab_bg)),
             (ColorToken::SurfaceCanvas, rgba(self.app_bg)),
             (ColorToken::SurfacePanel, rgba(self.panel_bg)),
-            (ColorToken::SurfaceChrome, rgba(chrome)),
+            (ColorToken::SurfaceChrome, rgba(self.tab_bg)),
             (ColorToken::SurfaceRaised, rgba(raised)),
             (ColorToken::SurfaceSunken, rgba(self.field_bg)),
             (ColorToken::LineBorder, rgba(border)),
-            (ColorToken::LineDivider, rgba(divider)),
+            (ColorToken::LineDivider, rgba(self.tab_bg)),
             (ColorToken::LineControlEdge, rgba(self.field_border)),
             (ColorToken::LineGrip, rgba(grip)),
             (ColorToken::LineFocus, rgba(self.focus)),
             (ColorToken::AccentSolid, rgba(self.accent)),
             (ColorToken::AccentHover, rgba(self.accent_hover)),
             (ColorToken::AccentText, rgba(self.hot_text)),
-            (ColorToken::TextNormal, rgba(self.text)),
-            (ColorToken::TextMuted, rgba(self.text_dim)),
+            (ColorToken::TextNormal, rgba(self.tab_text_active)),
+            (ColorToken::TextMuted, rgba(self.tab_text)),
             (ColorToken::TextFaint, rgba(self.text_faint)),
             (ColorToken::StateHover, rgba(self.hover)),
             (ColorToken::StatePressed, rgba(self.pressed)),
@@ -690,7 +676,8 @@ mod tests {
             };
             let resolved = craft_theme::resolve(&t.craft_theme_def(false), appearance, None);
             assert_eq!(resolved.tokens.color.surface.panel, rgba(t.panel_bg));
-            assert_eq!(resolved.tokens.color.surface.background, rgba(t.app_bg));
+            assert_eq!(resolved.tokens.color.surface.background, rgba(t.tab_bg));
+            assert_eq!(resolved.tokens.color.surface.canvas, rgba(t.app_bg));
             assert_eq!(resolved.tokens.color.accent.solid, rgba(t.accent));
             assert_eq!(resolved.tokens.color.line.focus, rgba(t.focus));
             if kind != ThemeKind::Light {
