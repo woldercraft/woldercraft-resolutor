@@ -14,7 +14,7 @@ use craft_host::target::Backend;
 use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
 use craft_keymap::Overrides;
-use craft_theme::Mode;
+use craft_theme::{ContrastChoice, Mode, ThemeDef};
 use craft_ui::InstallSpec;
 use craft_ui::fonts::{I18nScripts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand};
@@ -73,6 +73,28 @@ pub fn install_headless_with(ctx: &Context, system: Arc<dyn WindowSystem>) {
     }
 }
 
+#[derive(Clone)]
+struct CachedCraftTheme {
+    tokens: crate::theme::Tokens,
+    accessible_contrast: bool,
+    def: Arc<ThemeDef>,
+}
+
+fn craft_theme_for(ctx: &Context, tokens: &crate::theme::Tokens, accessible_contrast: bool) -> Arc<ThemeDef> {
+    let id = Id::unique("resolutor-craft-theme");
+    ctx.data_mut(|data| {
+        if let Some(cached) = data.get_temp::<CachedCraftTheme>(id)
+            && cached.tokens == *tokens
+            && cached.accessible_contrast == accessible_contrast
+        {
+            return Arc::clone(&cached.def);
+        }
+        let def = Arc::new(tokens.craft_theme_def(accessible_contrast));
+        data.insert_temp(id, CachedCraftTheme { tokens: *tokens, accessible_contrast, def: Arc::clone(&def) });
+        def
+    })
+}
+
 /// From `raw_input_hook`, before each frame: the app's theme mode and interface scale, its host and the bindings it
 /// keeps for itself. The interface scale is egui's zoom factor as the app last set it (Settings ▸ Appearance ▸ UI
 /// Scale, View ▸ Reset Interface Zoom, [`zoom_keys`]); the runtime writes it back unchanged. With
@@ -80,7 +102,15 @@ pub fn install_headless_with(ctx: &Context, system: Arc<dyn WindowSystem>) {
 /// the app's `raw_input_hook` drops the main window's.
 pub fn before_input(ctx: &Context, app: &FilmcraftApp) {
     let mode = if app.ui.dark { Mode::Dark } else { Mode::Light };
-    let root = RootEnv::new().mode(mode).scale(Scale::new(ctx.zoom_factor()));
+    let accessible_contrast = app.session.prefs.appearance.accessible_contrast;
+    let contrast = if accessible_contrast { ContrastChoice::High } else { ContrastChoice::Standard };
+    let theme_def = craft_theme_for(ctx, &app.tokens, accessible_contrast);
+    let root = RootEnv::new()
+        .mode(mode)
+        .contrast(contrast)
+        .library_theme(theme_def)
+        .tooltips(app.session.prefs.general.show_tool_tips)
+        .scale(Scale::new(ctx.zoom_factor()));
     let window_input = if app.control_input_only { WindowInput::Dropped } else { WindowInput::Live };
     embed::before_input(ctx, |_output| {
         FrameInput::new(root).commands(CommandInput::new().overrides(Arc::clone(&OVERRIDES))).host(Arc::clone(&HOST)).window_input(window_input)

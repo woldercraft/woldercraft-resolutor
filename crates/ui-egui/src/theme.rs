@@ -375,6 +375,78 @@ impl Tokens {
         self
     }
 
+    /// Builds a `craft_theme::ThemeDef` matching these tokens so `craft_ui`'s `DockArea`
+    /// (panel frames, tab strips, dividers, grips, and popups) shares Resolutor's palette.
+    pub fn craft_theme_def(&self, accessible_contrast: bool) -> craft_theme::ThemeDef {
+        use craft_theme::{ColorToken, ContrastIntent, ModePins, ModeSeeds, Pins, Rgba, Seeds, Status, ThemeDef, ThemeId, Variants};
+
+        let rgba = |c: Color32| Rgba::rgb(c.r(), c.g(), c.b()).with_alpha(c.a());
+        let (chrome, raised, border, divider, grip) = match self.kind {
+            ThemeKind::Dark => (
+                Color32::from_rgb(0x13, 0x13, 0x13),
+                self.control_surface,
+                if accessible_contrast { self.field_border } else { Color32::from_rgb(0x24, 0x24, 0x24) },
+                if accessible_contrast { self.separator } else { Color32::from_rgb(0x24, 0x24, 0x24) },
+                Color32::from_rgb(0x3a, 0x3a, 0x3a),
+            ),
+            ThemeKind::Medium => (
+                Color32::from_rgb(0x25, 0x25, 0x25),
+                Color32::from_rgb(0x3a, 0x3a, 0x3a),
+                if accessible_contrast { self.field_border } else { Color32::from_rgb(0x26, 0x26, 0x26) },
+                if accessible_contrast { self.separator } else { Color32::from_rgb(0x26, 0x26, 0x26) },
+                Color32::from_rgb(0x4e, 0x4e, 0x4e),
+            ),
+            ThemeKind::Light => (
+                self.header_bg,
+                Color32::from_rgb(0xf4, 0xf4, 0xf4),
+                if accessible_contrast { self.field_border } else { Color32::from_rgb(0xc4, 0xc4, 0xc4) },
+                self.separator,
+                Color32::from_rgb(0x9a, 0x9a, 0x9a),
+            ),
+        };
+        let pins = Pins::from_iter([
+            (ColorToken::SurfaceBackground, rgba(self.app_bg)),
+            (ColorToken::SurfaceCanvas, rgba(self.app_bg)),
+            (ColorToken::SurfacePanel, rgba(self.panel_bg)),
+            (ColorToken::SurfaceChrome, rgba(chrome)),
+            (ColorToken::SurfaceRaised, rgba(raised)),
+            (ColorToken::SurfaceSunken, rgba(self.field_bg)),
+            (ColorToken::LineBorder, rgba(border)),
+            (ColorToken::LineDivider, rgba(divider)),
+            (ColorToken::LineControlEdge, rgba(self.field_border)),
+            (ColorToken::LineGrip, rgba(grip)),
+            (ColorToken::LineFocus, rgba(self.focus)),
+            (ColorToken::AccentSolid, rgba(self.accent)),
+            (ColorToken::AccentHover, rgba(self.accent_hover)),
+            (ColorToken::AccentText, rgba(self.hot_text)),
+            (ColorToken::TextNormal, rgba(self.text)),
+            (ColorToken::TextMuted, rgba(self.text_dim)),
+            (ColorToken::TextFaint, rgba(self.text_faint)),
+            (ColorToken::StateHover, rgba(self.hover)),
+            (ColorToken::StatePressed, rgba(self.pressed)),
+            (ColorToken::StateSelected, rgba(self.row_selected)),
+            (ColorToken::StateSelectedHover, rgba(self.row_selected)),
+        ]);
+        ThemeDef {
+            id: ThemeId::parse_user("resolutor.ui").unwrap_or_else(|_| ThemeId::suite_default()),
+            name: "Resolutor".to_string(),
+            version: 1,
+            seeds: Seeds {
+                neutral: rgba(self.panel_bg),
+                accent: rgba(self.accent),
+                status: Status { good: rgba(self.render_green), warn: rgba(self.render_yellow), bad: rgba(self.danger), info: rgba(self.focus) },
+            },
+            mode_seeds: ModeSeeds::default(),
+            shape: None,
+            variants: Variants::Both,
+            pins: ModePins { light: pins.clone(), dark: pins },
+            high_contrast: ModePins::default(),
+            contrast_intent: ContrastIntent::Standard,
+            icon_pack: None,
+            apps: Default::default(),
+        }
+    }
+
     /// Mono font for timecode.
     pub fn mono(size: f32) -> FontId {
         FontId::new(size, FontFamily::Monospace)
@@ -600,6 +672,31 @@ mod tests {
         }
         let v = |c: Color32| egui::ecolor::HsvaGamma::from(c).v;
         assert!(v(t.playhead) > v(pink) && v(t.timecode) > v(pink) && v(t.track_target) < v(pink), "lighter and darker as the default blues are");
+    }
+
+    #[test]
+    fn craft_theme_def_matches_resolutor_surfaces_and_subtle_borders() {
+        let rgba = |c: Color32| craft_theme::Rgba::rgb(c.r(), c.g(), c.b()).with_alpha(c.a());
+        for (kind, mode) in
+            [(ThemeKind::Dark, craft_theme::Mode::Dark), (ThemeKind::Medium, craft_theme::Mode::Dark), (ThemeKind::Light, craft_theme::Mode::Light)]
+        {
+            let t = Tokens::for_kind(kind).with_appearance(Some([0xe0, 0x45, 0x7b]), false);
+            let appearance = craft_theme::Appearance {
+                mode,
+                contrast: craft_theme::Contrast::Standard,
+                size: craft_theme::Size::Compact,
+                text_size: craft_theme::TextSize::Small,
+                reduced_motion: false,
+            };
+            let resolved = craft_theme::resolve(&t.craft_theme_def(false), appearance, None);
+            assert_eq!(resolved.tokens.color.surface.panel, rgba(t.panel_bg));
+            assert_eq!(resolved.tokens.color.surface.background, rgba(t.app_bg));
+            assert_eq!(resolved.tokens.color.accent.solid, rgba(t.accent));
+            assert_eq!(resolved.tokens.color.line.focus, rgba(t.focus));
+            if kind != ThemeKind::Light {
+                assert!(resolved.tokens.color.line.border.0[0] <= 0x26, "dark dock border stays subtle: {:?}", resolved.tokens.color.line.border);
+            }
+        }
     }
 
     /// Chinese media and track names must render even when the interface stays in English.
