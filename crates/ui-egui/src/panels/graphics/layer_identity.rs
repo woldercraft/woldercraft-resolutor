@@ -212,6 +212,16 @@ fn hash_param_value(h: &mut u64, value: &ParamValue) {
             }
         }
         // Mask paths are not used by layer layout parameters.
+        ParamValue::Gradient(stops) => {
+            hash_bytes(h, b"g");
+            hash_bytes(h, &(stops.len() as u64).to_le_bytes());
+            for s in stops {
+                hash_bytes(h, &s.pos.to_le_bytes());
+                for c in s.color {
+                    hash_bytes(h, &c.to_le_bytes());
+                }
+            }
+        }
         ParamValue::Path(_) => hash_bytes(h, b"p"),
     }
 }

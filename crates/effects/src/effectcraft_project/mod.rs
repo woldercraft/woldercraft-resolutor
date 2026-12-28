@@ -4,7 +4,9 @@
 //! ([`props`]). Compositions, and each layer within them ([`Layers`]), sit behind `Arc` so undo
 //! snapshots share everything that did not change.
 
+pub mod ae_order;
 pub mod build;
+pub mod dolby_vision;
 pub mod essential;
 mod file_check;
 pub mod limits;
@@ -37,7 +39,9 @@ mod reach;
 mod settings;
 
 pub use comp::{Comp, Guide, Renderer, Resolution};
-pub use footage::{AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin};
+pub use footage::{
+    AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, PCRAFT_MAX_INPUT, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin,
+};
 pub use item::NO_LAYER;
 pub use item::{Heard, Item, ItemId, ItemKind, LayerId};
 pub use layer::{
@@ -66,6 +70,10 @@ pub struct Project {
     /// Render Queue preferences (Notify, storage overflow folders).
     #[serde(default, skip_serializing_if = "render_queue::RenderQueuePrefs::is_default")]
     pub render_prefs: render_queue::RenderQueuePrefs,
+    /// The identities of the template instances in this state ([`essential::InstanceIds`]). Not
+    /// saved: a project that is opened starts with new ones.
+    #[serde(skip)]
+    pub instance_ids: essential::InstanceIds,
 }
 
 #[cfg(test)]

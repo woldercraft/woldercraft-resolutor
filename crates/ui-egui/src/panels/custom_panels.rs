@@ -276,7 +276,7 @@ pub fn dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             && let Some(sel_id) = d.selected
                         {
                             app.custom_panels.panels.retain(|p| p.id != sel_id);
-                            let _ = app.ui.dock.apply(craft_ui::docking::Action::Close { panel: PanelKind::Custom(sel_id) });
+                            let _ = app.ui.dock.apply(craft_behavior::dock::Action::close(PanelKind::Custom(sel_id)));
                             d.selected = app.custom_panels.panels.first().map(|p| p.id);
                             changed = true;
                         }

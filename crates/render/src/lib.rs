@@ -37,6 +37,7 @@ mod stretch;
 pub mod track;
 pub mod transitions;
 pub mod vfx;
+pub mod vfx_dag;
 pub mod vfx_graph;
 
 use std::sync::Arc;
@@ -72,6 +73,10 @@ impl<F: Fn(ItemId) -> Option<SharedSource> + Send + Sync> SourceProvider for F {
 /// nothing and are silent, which also ends a sequence that contains itself (only a damaged project
 /// has one: the editor refuses the edit).
 pub const MAX_NEST_DEPTH: u32 = 8;
+
+/// Largest factor effect sizes (blur radii, median windows…) are scaled up by for a layer decoded
+/// larger than its stored media size. Real layers are decoded at or below the source size.
+pub(crate) const MAX_EFFECT_PX_SCALE: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderOptions {
@@ -228,6 +233,43 @@ impl Layer {
     }
 }
 
+fn apply_track_effects(img: &mut Image, track: &filmcraft_project::Track, project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, tc: &str) {
+    if !opts.effects {
+        return;
+    }
+    let has_fx = track.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic));
+    if !has_fx {
+        return;
+    }
+    let cx = effects::FxCtx {
+        t,
+        px_scale: opts.scale,
+        mask_scale: opts.scale,
+        seconds: t.seconds(),
+        timecode: tc,
+        clip_name: &track.name,
+        project: Some(project),
+        env: None,
+        frame_rate: seq.settings.frame_rate.as_f64(),
+        working: seq.settings.color.working,
+    };
+    let mut ec_chain: Vec<(usize, &filmcraft_project::EffectInstance)> = Vec::new();
+    for (idx, e) in track.effects.iter().enumerate().filter(|(_, e)| e.enabled && e.def().is_some_and(|d| !d.intrinsic)) {
+        if e.effect.starts_with("ec.") && filmcraft_effects::find(&e.effect).is_some() {
+            ec_chain.push((idx, e));
+        } else {
+            if !ec_chain.is_empty() {
+                effectcraft_bridge::apply_chain(img, &ec_chain, &cx);
+                ec_chain.clear();
+            }
+            mask::apply_effect(img, e, &cx);
+        }
+    }
+    if !ec_chain.is_empty() {
+        effectcraft_bridge::apply_chain(img, &ec_chain, &cx);
+    }
+}
+
 /// Render a sequence, or only its video track `only` (a multi-camera angle; drawn even when the
 /// track's output is off).
 pub(crate) fn render_seq_tracks(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider, only: Option<usize>) -> Image {
@@ -276,11 +318,12 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             let p = tr.progress(t) as f32;
             // Reverse plays the transition backwards (e.g. an iris closing on the outgoing clip)
             // while still going from A to B.
-            let mixed = if tr.reverse {
+            let mut mixed = if tr.reverse {
                 transitions::apply_scaled(&tr.effect, &lb, &la, 1.0 - p, opts.scale)
             } else {
                 transitions::apply_scaled(&tr.effect, &la, &lb, p, opts.scale)
             };
+            apply_track_effects(&mut mixed, track, project, seq, t, opts, &tc);
             blend::composite(canvas.get(), &mixed, 1.0, bl);
             continue;
         }
@@ -304,9 +347,11 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
             }
             continue;
         }
-        match item_layer_ex(project, seq, item, t, opts, sources, LayerWant { tc: &tc, allow_region: true }) {
-            Some(Layer::Full { image, opacity, blend: bl, opaque }) => {
-                if canvas.is_empty() && opaque && opacity == 1.0 && bl == Blend::Normal && (image.w, image.h) == (w, h) {
+        let has_track_fx = opts.effects && track.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic));
+        match item_layer_ex(project, seq, item, t, opts, sources, LayerWant { tc: &tc, allow_region: !has_track_fx }) {
+            Some(Layer::Full { mut image, opacity, blend: bl, opaque }) => {
+                apply_track_effects(&mut image, track, project, seq, t, opts, &tc);
+                if canvas.is_empty() && opaque && !has_track_fx && opacity == 1.0 && bl == Blend::Normal && (image.w, image.h) == (w, h) {
                     // mixing an opaque layer over transparent black gives the layer itself
                     canvas.set(image);
                 } else {
@@ -334,6 +379,7 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
         let cx = effects::FxCtx {
             t,
             px_scale: opts.scale,
+            mask_scale: opts.scale,
             seconds: t.seconds(),
             timecode: &tc,
             clip_name: "Timeline",
@@ -370,6 +416,7 @@ pub(crate) fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackIt
     let cx = effects::FxCtx {
         t: mt,
         px_scale: opts.scale,
+        mask_scale: opts.scale,
         seconds: (t - item.start).seconds(),
         timecode: tc,
         clip_name: &item.name,
@@ -619,12 +666,18 @@ pub(crate) fn item_layer_ex(
     };
     let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
     // layer px → source px → sequence px → output px
-    let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+    let mut m =
+        Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+    // Effect sizes scale with the picture actually decoded over the width the project stored for the
+    // media; a stored width far off the file's (a damaged or crafted project) must not blow them up.
+    let mask_scale = px_scale;
+    let px_scale = px_scale.min(MAX_EFFECT_PX_SCALE);
     if opts.effects {
         let env = vfx::ItemEnv { project, seq, item, t, opts, sources, want, layer_size: (layer.w, layer.h), layer_to_output: m, tc };
         let cx = effects::FxCtx {
             t: mt,
             px_scale,
+            mask_scale,
             seconds: (t - item.start).seconds(),
             timecode: tc,
             clip_name: &item.name,
@@ -660,9 +713,12 @@ pub(crate) fn item_layer_ex(
             }
         } else {
             let mut ec_chain: Vec<(usize, &filmcraft_project::EffectInstance)> = Vec::new();
-            let flush_ec = |layer: &mut Image, chain: &mut Vec<(usize, &filmcraft_project::EffectInstance)>| {
+            let flush_ec = |layer: &mut Image, chain: &mut Vec<(usize, &filmcraft_project::EffectInstance)>, mat: &mut Affine| {
                 if !chain.is_empty() {
-                    effectcraft_bridge::apply_chain(layer, chain, &cx);
+                    let [ox, oy] = effectcraft_bridge::apply_chain_with_offset(layer, chain, &cx);
+                    if ox.abs() > 1e-6 || oy.abs() > 1e-6 {
+                        *mat = mat.then_apply(&Affine::translate(ox, oy));
+                    }
                     chain.clear();
                 }
             };
@@ -671,7 +727,7 @@ pub(crate) fn item_layer_ex(
                     return None;
                 }
                 if item.color_graph.is_some() && e.effect == "lumetri" {
-                    flush_ec(&mut layer, &mut ec_chain);
+                    flush_ec(&mut layer, &mut ec_chain, &mut m);
                     if let Some(cg) = &item.color_graph
                         && !applied_cg
                     {
@@ -686,11 +742,11 @@ pub(crate) fn item_layer_ex(
                 if e.effect.starts_with("ec.") && filmcraft_effects::find(&e.effect).is_some() {
                     ec_chain.push((idx, e));
                 } else {
-                    flush_ec(&mut layer, &mut ec_chain);
+                    flush_ec(&mut layer, &mut ec_chain, &mut m);
                     mask::apply_effect(&mut layer, e, &cx);
                 }
             }
-            flush_ec(&mut layer, &mut ec_chain);
+            flush_ec(&mut layer, &mut ec_chain, &mut m);
         }
         if let Some(cg) = &item.color_graph
             && !applied_cg
@@ -707,7 +763,7 @@ pub(crate) fn item_layer_ex(
             }
         }
     }
-    mask::apply_opacity_masks(&mut layer, item, mt, px_scale);
+    mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);
     let placed = if layer.w == w && layer.h == h && identity_placement(&m) { layer } else { layer.transformed(w, h, &m) };
     let (op, bl) = opacity_blend(item, mt);
     Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false })
@@ -829,6 +885,7 @@ pub(crate) fn base_layer(
             }
         }
         ItemKind::AdjustmentLayer { .. } => return None,
+        ItemKind::Script(_) => return None,
         ItemKind::Graphic { .. } => {
             // standard effects work on the graphic at source resolution, then Motion places it
             let (gw, gh) = (((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1));

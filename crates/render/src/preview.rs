@@ -344,6 +344,7 @@ fn hash_source(h: &mut Fnv128, project: &Project, id: ItemId, kind: TrackKind, d
         }
         ItemKind::AdjustmentLayer { .. } => h.json(&("adjustment", &pi.kind)),
         ItemKind::Graphic { .. } => h.json(&("graphic", &pi.kind)),
+        ItemKind::Script(_) => h.json(&"script-not-media"),
         ItemKind::Sequence(s) => {
             h.json(&("sequence", &s.settings));
             if kind == TrackKind::Audio {
@@ -427,7 +428,20 @@ pub fn effect_cost_ms(id: &str) -> f64 {
         | "vr_blur"
         | "vr_glow"
         | "vr_denoise"
-        | "vr_sharpen" => 50.0,
+        | "vr_sharpen"
+        | "camera_shake" => 50.0,
+        id if id.starts_with("ec.blur.")
+            || id.starts_with("ec.time.")
+            || id.starts_with("ec.sim.")
+            || id.starts_with("ec.noise.")
+            || id.starts_with("ec.vr.")
+            || id.starts_with("ec.keying.")
+            || id.starts_with("ec.key.")
+            || id.starts_with("ec.matte.")
+            || matches!(id, "ec.distort.turbulentdisplace" | "ec.stylize.glow" | "ec.distort.liquify") =>
+        {
+            50.0
+        }
         "vertical_flip" | "horizontal_flip" | "crop" | "timecode" | "black_white" | "extract" | "clip_name" | "strobe" | "mosaic" | "mirror"
         | "simple_text" | "track_matte" => 6.0,
         _ => 20.0,
@@ -466,6 +480,7 @@ fn decode_cost_ms(project: &Project, id: ItemId, depth: u32) -> f64 {
         }
         ItemKind::Subclip { parent, .. } => decode_cost_ms(project, *parent, depth + 1),
         ItemKind::AdjustmentLayer { .. } => 0.0,
+        ItemKind::Script(_) => 0.0,
         // vector layers are drawn on the CPU (cached while static)
         ItemKind::Graphic { .. } => 1.5,
         ItemKind::Sequence(s) => {
@@ -490,7 +505,9 @@ fn item_fx_cost(it: &TrackItem, px: f64) -> f64 {
 }
 
 fn cpu_layer(project: &Project, it: &TrackItem) -> bool {
-    let fx = it.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic)) || it.has_opacity_masks();
+    let fx = it.effects.iter().any(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()))
+        || it.has_opacity_masks()
+        || it.vfx_graph.as_ref().is_some_and(|g| g.requires_dag_eval() && !crate::vfx_dag::vfx_graph_gpu_ok(g));
     let blend = crate::opacity_blend(it, it.source_in).1 != crate::Blend::Normal;
     let nested = project.item(it.item).is_some_and(|p| matches!(p.kind, ItemKind::Sequence(_)));
     fx || blend || nested

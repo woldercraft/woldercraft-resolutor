@@ -328,7 +328,8 @@ pub fn apply_color_dag_cpu(dag: &ColorDagOp, img: &mut Image) {
                     } else {
                         None
                     };
-                    let win_cov = op.node_mask.as_ref().filter(|m| m.cov.len() == n_px).map(|m| m.cov.as_slice());
+                    let win_cov_buf = op.node_mask.as_ref().filter(|m| m.is_valid_for(w as u32, h as u32)).map(|m| m.resolve_cov());
+                    let win_cov = win_cov_buf.as_deref();
                     let up_key_img = in_key.and_then(|(ks, _)| slots.get(ks as usize).and_then(|s| s.as_ref()));
                     let inv_edge = in_key.is_some_and(|(_, inv)| inv);
                     let in_gain = key_input_gain.clamp(0.0, 2.0);

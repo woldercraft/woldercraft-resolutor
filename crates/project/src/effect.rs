@@ -53,6 +53,8 @@ pub enum ParamKind {
     },
     /// Colour wheel offset (x, y in −1..1).
     Wheel,
+    /// Multi-stop colour and opacity gradient ramp.
+    Gradient,
     /// A mask path (edited on the Program monitor).
     Path,
 }

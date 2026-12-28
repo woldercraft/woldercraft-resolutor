@@ -65,6 +65,7 @@ fn meta(command: &str) -> Option<(&'static str, &'static str)> {
         "clip.fieldOptions" => (tl!("Field Options"), "fieldOptions"),
         "clip.speedDuration" => (tl!("Clip Speed / Duration"), "speedDuration"),
         "sequence.removeSilence" | "clip.removeSilence" => (tl!("Remove Silence"), "removeSilence"),
+        "sequence.matchAudioSample" | "clip.matchAudioSample" => (tl!("Match Audio Sample"), "matchAudioSample"),
         "clip.rename" => (tl!("Rename"), "rename"),
         "file.closeProject" => (tl!("Save Project"), "closeProject"),
         "app.quit" => (tl!("Save Project"), "quit"),
@@ -213,6 +214,7 @@ fn defaults(app: &FilmcraftApp, id: &str) -> (Value, Value) {
                 "effects": names.iter().map(|n| n.0.clone()).collect::<Vec<_>>()});
             if id == "edit.pasteAttributes" {
                 p["scaleTimes"] = json!(true);
+                p["replaceEffects"] = json!(true);
             }
             (p, json!({"video": has_v, "audio": has_a, "effects": names}))
         }
@@ -310,6 +312,36 @@ fn defaults(app: &FilmcraftApp, id: &str) -> (Value, Value) {
                     "minStrip": s.prefs.silence.min_strip,
                     "clips": c,
                     "previewScope": s.prefs.silence.preview_scope.as_deref().unwrap_or("all")
+                }),
+                Value::Null,
+            )
+        }
+        "sequence.matchAudioSample" => (
+            json!({
+                "samples": [],
+                "similarity": (s.prefs.sample_match.similarity * 100.0).round(),
+                "prePad": s.prefs.sample_match.pre_pad,
+                "postPad": s.prefs.sample_match.post_pad,
+                "action": s.prefs.sample_match.action,
+                "tracks": s.prefs.sample_match.tracks,
+                "allSequence": true,
+                "previewScope": s.prefs.sample_match.preview_scope.as_deref().unwrap_or("visible")
+            }),
+            Value::Null,
+        ),
+        "clip.matchAudioSample" => {
+            let c: Vec<u64> = s.state.selection.iter().map(|id| id.0).collect();
+            (
+                json!({
+                    "samples": [],
+                    "clips": c,
+                    "similarity": (s.prefs.sample_match.similarity * 100.0).round(),
+                    "prePad": s.prefs.sample_match.pre_pad,
+                    "postPad": s.prefs.sample_match.post_pad,
+                    "action": s.prefs.sample_match.action,
+                    "tracks": s.prefs.sample_match.tracks,
+                    "allSequence": false,
+                    "previewScope": s.prefs.sample_match.preview_scope.as_deref().unwrap_or("all")
                 }),
                 Value::Null,
             )
@@ -416,9 +448,11 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let can_save = app.session.path.is_some() || crate::native_dialogs::FileDialog::SaveProject { name: String::new() }.available(&app.hooks);
     // the title is translated; the window keeps one id whatever the interface language
     let id = egui::Id::unique(("clip-dialog", pre));
-    egui::Window::new(title).id(id).collapsible(false).resizable(false).default_width(360.0).centered(ctx).show(ctx, |ui| {
+    let default_w = if d.command.ends_with(".matchAudioSample") { 430.0 } else { 360.0 };
+    let mut valid = true;
+    let mut pick_sample_files = false;
+    egui::Window::new(title).id(id).collapsible(false).resizable(false).default_width(default_w).centered(ctx).show(ctx, |ui| {
         let p = &mut d.params;
-        let mut valid = true;
         match d.command.as_str() {
             "edit.pasteAttributes" | "edit.removeAttributes" => {
                 let (v, a) = (d.info["video"].as_bool().unwrap_or(true), d.info["audio"].as_bool().unwrap_or(true));
@@ -459,6 +493,15 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 }
                 if d.command == "edit.pasteAttributes" {
                     ui.separator();
+                    let mut replace = p["replaceEffects"].as_bool().unwrap_or(true);
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Effects Mode:"));
+                        let r_rep = ui.radio_value(&mut replace, true, tl!("Replace"));
+                        push(&mut elems, format!("{pre}.replaceEffects.replace"), &r_rep, tl!("Replace"));
+                        let r_add = ui.radio_value(&mut replace, false, tl!("Append"));
+                        push(&mut elems, format!("{pre}.replaceEffects.append"), &r_add, tl!("Append"));
+                    });
+                    p["replaceEffects"] = json!(replace);
                     check(ui, &mut elems, pre, p, "scaleTimes", tl!("Scale Attribute Times"), true);
                 }
             }
@@ -763,6 +806,9 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     ui.label(RichText::new(tl!("Detecting silences…")).color(app.tokens.text_faint));
                 }
             }
+            "sequence.matchAudioSample" | "clip.matchAudioSample" => {
+                show_match_audio_sample(ui, app, &mut d, pre, &mut elems, &mut valid, &mut pick_sample_files);
+            }
             "file.closeProject" | "app.quit" | "file.open" => {
                 ui.label(tlf!("Save changes to “{project_name}” before closing?", project_name));
                 ui.add_space(8.0);
@@ -797,7 +843,15 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
             if r.clicked() {
                 action = Some("cancel");
             }
-            let ok_label = if d.command.ends_with(".removeSilence") { tl!("Remove") } else { tl!("OK") };
+            let ok_label = match d.command.as_str() {
+                "sequence.removeSilence" | "clip.removeSilence" => tl!("Remove"),
+                "sequence.matchAudioSample" | "clip.matchAudioSample" => match d.params.get("action").and_then(Value::as_str).unwrap_or("cutAndGroup") {
+                    "rippleDelete" => tl!("Remove"),
+                    "lift" => tl!("Lift"),
+                    _ => tl!("Cut & Group"),
+                },
+                _ => tl!("OK"),
+            };
             let r = ui.add_enabled(valid, egui::Button::new(ok_label));
             push(&mut elems, format!("{pre}.ok"), &r, "OK");
             if r.clicked() {
@@ -808,10 +862,14 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     for (id, r, l) in elems {
         app.auto.add_response(&id, &r, &l);
     }
+    if pick_sample_files {
+        open_match_sample_picker(app);
+    }
     if crate::widgets::escape_closes(ctx) {
         action = Some("cancel");
     }
     if action.is_none()
+        && valid
         && ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.pointer.any_down())
         && !matches!(d.command.as_str(), "file.closeProject" | "app.quit" | "file.open")
     {
@@ -962,9 +1020,281 @@ fn finish(d: &ClipDialogDraft) -> Value {
         "sequence.removeSilence" | "clip.removeSilence" => {
             p.as_object_mut().map(|m| m.remove("previewScope"));
         }
+        "sequence.matchAudioSample" | "clip.matchAudioSample" => {
+            if let Some(m) = p.as_object_mut() {
+                m.remove("previewScope");
+                if m.get("allSequence").and_then(Value::as_bool) == Some(true) {
+                    m.remove("clips");
+                }
+            }
+        }
         _ => {}
     }
     p
+}
+
+fn show_match_audio_sample(
+    ui: &mut egui::Ui,
+    app: &mut FilmcraftApp,
+    d: &mut ClipDialogDraft,
+    pre: &str,
+    elems: &mut Elems,
+    valid: &mut bool,
+    pick_sample_files: &mut bool,
+) {
+    show_match_sample_list(ui, app, d, pre, elems, valid, pick_sample_files);
+    ui.add_space(6.0);
+    show_match_sample_grid(ui, app, d, pre, elems);
+    if *valid {
+        if let Some(prev) = &app.tl.sample_match_preview {
+            ui.add_space(4.0);
+            let count = prev.ranges.len();
+            let sec = format!("{:.1}", prev.total_seconds);
+            ui.label(RichText::new(tlf!("{count} matches detected ({sec}s)", count = count, sec = sec)).color(app.tokens.hot_text));
+        } else if app.tl.sample_match_change_time.is_some() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(tl!("Detecting matches…")).color(app.tokens.text_faint));
+        }
+    }
+}
+
+fn show_match_sample_list(
+    ui: &mut egui::Ui,
+    app: &FilmcraftApp,
+    d: &mut ClipDialogDraft,
+    pre: &str,
+    elems: &mut Elems,
+    valid: &mut bool,
+    pick_sample_files: &mut bool,
+) {
+    ui.label(RichText::new(tl!("Audio Samples:")).strong());
+    let selectable = filmcraft_engine::sample_match::sample_refs_from_selection(&app.session);
+    let can_pick_files = crate::native_dialogs::FileDialog::open_files(filmcraft_media::AUDIO_EXTENSIONS).available(&app.hooks);
+    let mut cur_samples = d.params.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
+
+    ui.horizontal(|ui| {
+        let r_files = ui.add_enabled(can_pick_files, egui::Button::new(tl!("Add Files…")));
+        push(elems, format!("{pre}.addFiles"), &r_files, "Add Files");
+        if r_files.clicked() {
+            *pick_sample_files = true;
+        }
+
+        let r_clips = ui.add_enabled(!selectable.is_empty(), egui::Button::new(tl!("Add Selected Clips")));
+        push(elems, format!("{pre}.addClips"), &r_clips, "Add Selected Clips");
+        if r_clips.clicked() {
+            for item in selectable {
+                let dup = cur_samples.iter().any(|x| {
+                    x.get("kind") == item.get("kind")
+                        && x.get("item") == item.get("item")
+                        && x.get("sourceIn") == item.get("sourceIn")
+                        && x.get("duration") == item.get("duration")
+                });
+                if !dup {
+                    cur_samples.push(item);
+                }
+            }
+            d.params["samples"] = json!(cur_samples);
+            d.error.clear();
+        }
+
+        if !cur_samples.is_empty() {
+            let r_clear = ui.button(tl!("Clear All"));
+            push(elems, format!("{pre}.clearSamples"), &r_clear, "Clear All");
+            if r_clear.clicked() {
+                cur_samples.clear();
+                d.params["samples"] = json!(cur_samples);
+            }
+        }
+    });
+
+    ui.add_space(2.0);
+    if cur_samples.is_empty() {
+        *valid = false;
+        ui.label(RichText::new(tl!("Add audio files or select clips on the timeline to match.")).color(app.tokens.text_faint));
+        return;
+    }
+
+    let mut remove_idx: Option<usize> = None;
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(105.0).id_salt("match-sample-list").show(ui, |ui| {
+            for (idx, entry) in cur_samples.iter().enumerate() {
+                let badge = match entry.get("kind").and_then(Value::as_str).unwrap_or("file") {
+                    "clip" => "[Clip]",
+                    "item" => "[Bin]",
+                    _ => "[File]",
+                };
+                let label = entry.get("label").and_then(Value::as_str).or_else(|| entry.get("path").and_then(Value::as_str)).unwrap_or("Sample");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(badge).color(app.tokens.text_faint).monospace());
+                    ui.label(label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let r_rm = ui.small_button("×");
+                        push(elems, format!("{pre}.removeSample.{idx}"), &r_rm, format!("Remove {label}"));
+                        if r_rm.clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                });
+            }
+        });
+    });
+    if let Some(idx) = remove_idx {
+        cur_samples.remove(idx);
+        d.params["samples"] = json!(cur_samples);
+    }
+}
+
+fn show_match_sample_grid(ui: &mut egui::Ui, app: &mut FilmcraftApp, d: &mut ClipDialogDraft, pre: &str, elems: &mut Elems) {
+    let p = &mut d.params;
+    let is_clip = d.command.starts_with("clip.");
+    egui::Grid::new("match-audio-sample-grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        ui.spacing_mut().slider_width = 175.0;
+
+        ui.label(tl!("Action:"));
+        let mut act = p.get("action").and_then(Value::as_str).unwrap_or(app.session.prefs.sample_match.action.as_str()).to_string();
+        ui.horizontal(|ui| {
+            for (val, lbl, aid) in [
+                ("cutAndGroup", tl!("Cut & Group"), "action.cutAndGroup"),
+                ("rippleDelete", tl!("Ripple Delete"), "action.rippleDelete"),
+                ("lift", tl!("Lift"), "action.lift"),
+            ] {
+                let r = ui.selectable_label(act == val, lbl);
+                push(elems, format!("{pre}.{aid}"), &r, lbl);
+                if r.clicked() {
+                    act = val.to_string();
+                }
+            }
+        });
+        p["action"] = json!(act);
+        ui.end_row();
+
+        ui.label(tl!("Affected tracks:"));
+        let is_ripple = p.get("action").and_then(Value::as_str) == Some("rippleDelete");
+        let mut trk = p.get("tracks").and_then(Value::as_str).unwrap_or(app.session.prefs.sample_match.tracks.as_str()).to_string();
+        ui.add_enabled_ui(!is_ripple, |ui| {
+            ui.horizontal(|ui| {
+                let r1 = ui.selectable_label(is_ripple || trk == "all", tl!("Video + Audio"));
+                push(elems, format!("{pre}.tracks.all"), &r1, "Video + Audio");
+                if r1.clicked() {
+                    trk = "all".to_string();
+                }
+                let r2 = ui.selectable_label(!is_ripple && trk == "audio", tl!("Audio Only"));
+                push(elems, format!("{pre}.tracks.audio"), &r2, "Audio Only");
+                if r2.clicked() {
+                    trk = "audio".to_string();
+                }
+            });
+        });
+        p["tracks"] = json!(trk);
+        ui.end_row();
+
+        ui.label(tl!("Analyze:"));
+        let mut all_seq = p.get("allSequence").and_then(Value::as_bool).unwrap_or(!is_clip);
+        let has_target_clips = p.get("clips").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) || !app.session.state.selection.is_empty();
+        ui.horizontal(|ui| {
+            let r1 = ui.selectable_label(all_seq, tl!("Entire sequence"));
+            push(elems, format!("{pre}.scopeSequence"), &r1, "Entire sequence");
+            if r1.clicked() {
+                all_seq = true;
+            }
+            let r2 = ui.add_enabled(has_target_clips, egui::Button::selectable(!all_seq, tl!("Selected clips")));
+            push(elems, format!("{pre}.scopeClips"), &r2, "Selected clips");
+            if r2.clicked() {
+                all_seq = false;
+                if p.get("clips").and_then(Value::as_array).is_none_or(|a| a.is_empty()) {
+                    let sel: Vec<u64> = app.session.state.selection.iter().map(|c| c.0).collect();
+                    p["clips"] = json!(sel);
+                }
+            }
+        });
+        p["allSequence"] = json!(all_seq);
+        ui.end_row();
+
+        ui.label(tl!("Similarity:"));
+        let mut sim = p
+            .get("similarity")
+            .and_then(Value::as_f64)
+            .map(|v| if v <= 1.0 { v * 100.0 } else { v })
+            .unwrap_or((app.session.prefs.sample_match.similarity * 100.0) as f64);
+        let r = ui.add(egui::Slider::new(&mut sim, 30.0..=99.0).suffix(" %").fixed_decimals(0));
+        push(elems, format!("{pre}.similarity"), &r, "Similarity");
+        if r.changed() {
+            p["similarity"] = json!(sim.round());
+        }
+        ui.end_row();
+
+        for (key, lbl, aid, def) in [
+            ("prePad", tl!("Pre-pad:"), "prePad", app.session.prefs.sample_match.pre_pad as i64),
+            ("postPad", tl!("Post-pad:"), "postPad", app.session.prefs.sample_match.post_pad as i64),
+        ] {
+            ui.label(lbl);
+            let mut v = p.get(key).and_then(Value::as_i64).unwrap_or(def);
+            let r = ui.add(egui::Slider::new(&mut v, 0..=120).suffix(" frames"));
+            push(elems, format!("{pre}.{aid}"), &r, aid);
+            if r.changed() {
+                p[key] = json!(v);
+            }
+            ui.end_row();
+        }
+
+        ui.label(tl!("Preview:"));
+        let mut scope = p.get("previewScope").and_then(Value::as_str).unwrap_or(if is_clip { "all" } else { "visible" }).to_string();
+        ui.horizontal(|ui| {
+            let r1 = ui.selectable_label(scope == "visible", tl!("Visible area"));
+            push(elems, format!("{pre}.previewVisible"), &r1, "Visible area");
+            if r1.clicked() {
+                scope = "visible".to_string();
+            }
+            let all_label = if !all_seq { tl!("Entire clip") } else { tl!("Entire sequence") };
+            let r2 = ui.selectable_label(scope == "all", all_label);
+            push(elems, format!("{pre}.previewAll"), &r2, "Entire");
+            if r2.clicked() {
+                scope = "all".to_string();
+            }
+        });
+        if p.get("previewScope").and_then(Value::as_str) != Some(&scope) {
+            p["previewScope"] = json!(scope);
+            if app.session.prefs.sample_match.preview_scope.as_deref() != Some(scope.as_str()) {
+                let mut next = app.session.prefs.clone();
+                next.sample_match.preview_scope = Some(scope);
+                let _ = app.session.set_prefs(next);
+            }
+        }
+        ui.end_row();
+    });
+}
+
+fn open_match_sample_picker(app: &mut FilmcraftApp) {
+    let exts: Vec<&str> = filmcraft_media::AUDIO_EXTENSIONS.iter().chain(filmcraft_media::VIDEO_EXTENSIONS).copied().collect();
+    app.pick_ui(crate::native_dialogs::FileDialog::open_files(&exts), |app, paths| {
+        if paths.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        let mut errs = Vec::new();
+        for path in &paths {
+            match filmcraft_engine::sample_match::sample_ref_from_file(&app.session, path) {
+                Ok(v) => added.push(v),
+                Err(e) => errs.push(e.to_string()),
+            }
+        }
+        if let Some(dlg) = app.ui.clip_dialog.as_mut()
+            && dlg.command.ends_with(".matchAudioSample")
+        {
+            let mut cur = dlg.params.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
+            for item in added {
+                if !cur.iter().any(|x| x.get("path") == item.get("path") && item.get("path").is_some()) {
+                    cur.push(item);
+                }
+            }
+            dlg.params["samples"] = json!(cur);
+            if !errs.is_empty() {
+                dlg.error = errs.join("; ");
+            } else {
+                dlg.error.clear();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use filmcraft_color::spaces::gamut_matrix;
 use filmcraft_color::{Curve, Gamut, GradeSpace, LogCurve, Range, hsl_to_rgb, linear_to_srgb, luma709, rgb_to_hsl, srgb_to_linear};
-use filmcraft_geom::{Affine, Vec2};
+use filmcraft_geom::Vec2;
 use filmcraft_project::{EffectInstance, ParamValue};
 use filmcraft_time::Tick;
 use rayon::prelude::*;
@@ -23,6 +23,9 @@ pub struct FxCtx<'a> {
     pub t: Tick,
     /// Working-image pixels per full-resolution clip pixel.
     pub px_scale: f32,
+    /// [`px_scale`](Self::px_scale) without the cap on effect sizes: mask outlines are placed in the
+    /// working image by the true ratio, however far the stored width is off the decoded one.
+    pub mask_scale: f32,
     /// Seconds since the clip start (for animated generators such as Noise/Strobe).
     pub seconds: f64,
     /// Formatted sequence timecode (for the Timecode effect).
@@ -90,14 +93,6 @@ pub(crate) fn noise_frame_seed(cx: &FxCtx) -> u64 {
     cx.t.0 as u64
 }
 
-pub(crate) fn hash3(x: usize, y: usize, z: u64) -> f32 {
-    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ z.wrapping_mul(0x1656_67B1_9E37_79F9);
-    h ^= h >> 31;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 29;
-    (h >> 40) as f32 / (1u64 << 24) as f32
-}
-
 /// Apply one effect. Unknown/unimplemented ids are a no-op (they still round-trip in the project).
 /// Largest Median radius in source pixels (the parameter's range).
 const MEDIAN_MAX_RADIUS: f32 = 100.0;
@@ -106,7 +101,7 @@ const MEDIAN_MAX_RADIUS: f32 = 100.0;
 /// converts to the working image (no cap at 4 working pixels: that made Radius > 4 look the same
 /// at full resolution). It stays within the parameter's range whatever a project file says, since
 /// the filter costs radius² per pixel, and within the image.
-fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
+pub(crate) fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
     let scale = if px_scale.is_finite() { px_scale.max(0.0) } else { 1.0 };
     let r = radius * scale;
     if !(r.is_finite() && r > 0.0) {
@@ -138,33 +133,6 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             if r > 0 {
                 median(img, r);
             }
-        }
-        "noise" => {
-            let amt = f(e, "amount", cx) / 100.0;
-            let colored = b(e, "color");
-            let clip = b(e, "clip");
-            let frame = noise_frame_seed(cx);
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let p = &mut row[x * 4..x * 4 + 4];
-                    let a = p[3];
-                    if a <= 0.0 {
-                        continue;
-                    }
-                    let n0 = hash3(x, y, frame) - 0.5;
-                    let ns = if colored { [n0, hash3(x, y, frame + 7777) - 0.5, hash3(x, y, frame + 99_991) - 0.5] } else { [n0; 3] };
-                    let c = enc([p[0] / a, p[1] / a, p[2] / a]);
-                    let mut o = [c[0] + ns[0] * amt, c[1] + ns[1] * amt, c[2] + ns[2] * amt];
-                    if clip {
-                        o = o.map(|v| v.clamp(0.0, 1.0));
-                    }
-                    let o = dec(o);
-                    p[0] = o[0] * a;
-                    p[1] = o[1] * a;
-                    p[2] = o[2] * a;
-                }
-            });
         }
         "mosaic" => {
             let bx = f(e, "horizontal", cx).max(1.0) as usize;
@@ -239,105 +207,6 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                 img.map_rgb(|o, _, _| [lc[0] + (o[0] - lc[0]) * blend, lc[1] + (o[1] - lc[1]) * blend, lc[2] + (o[2] - lc[2]) * blend]);
             }
         }
-        "twirl" => {
-            let c = point(e, "center", cx, img);
-            let ang = (f(e, "angle", cx) as f64).to_radians();
-            let rad = f(e, "radius", cx) as f64 / 100.0 * (img.w.min(img.h) as f64);
-            warp(img, |x, y| {
-                let (dx, dy) = (x - c.x, y - c.y);
-                let d = (dx * dx + dy * dy).sqrt();
-                if d >= rad {
-                    return (x, y);
-                }
-                let k = 1.0 - d / rad;
-                let a = ang * k * k;
-                let (s, co) = a.sin_cos();
-                (c.x + dx * co - dy * s, c.y + dx * s + dy * co)
-            });
-        }
-        "wave_warp" => {
-            let hgt = f(e, "height", cx) as f64 * cx.px_scale as f64;
-            let wid = (f(e, "width", cx) as f64 * cx.px_scale as f64).max(1.0);
-            let dir = (f(e, "direction", cx) as f64).to_radians();
-            let phase = cx.seconds * f(e, "speed", cx) as f64 * std::f64::consts::TAU;
-            let (ux, uy) = (dir.sin(), -dir.cos());
-            warp(img, |x, y| {
-                let along = x * ux + y * uy;
-                let off = hgt * (along / wid * std::f64::consts::TAU - phase).sin();
-                (x - uy * off, y + ux * off)
-            });
-        }
-        "lens_distortion" => {
-            let k = f(e, "curvature", cx) as f64 / 100.0;
-            let (cxp, cyp) = (
-                img.w as f64 / 2.0 + f(e, "h_decentering", cx) as f64 / 100.0 * img.w as f64 / 2.0,
-                img.h as f64 / 2.0 + f(e, "v_decentering", cx) as f64 / 100.0 * img.h as f64 / 2.0,
-            );
-            let norm = (img.w as f64 / 2.0).hypot(img.h as f64 / 2.0);
-            warp(img, |x, y| {
-                let (dx, dy) = ((x - cxp) / norm, (y - cyp) / norm);
-                let r2 = dx * dx + dy * dy;
-                let s = 1.0 - k * r2;
-                (cxp + dx * s * norm, cyp + dy * s * norm)
-            });
-        }
-        "basic_3d" => {
-            let sw = (f(e, "swivel", cx) as f64).to_radians();
-            let tl = (f(e, "tilt", cx) as f64).to_radians();
-            // authored in full-resolution pixels; the focal length follows the working image (#1920)
-            let dist = f(e, "distance", cx) as f64 * cx.px_scale as f64;
-            let (w, h) = (img.w as f64, img.h as f64);
-            let focal = w.max(h) * 1.2;
-            // inverse perspective mapping: ray through (x,y) intersected with rotated plane
-            warp_opt(img, |x, y| {
-                let (px, py) = (x - w / 2.0, y - h / 2.0);
-                let (ss, cs) = sw.sin_cos();
-                let (st, ct) = tl.sin_cos();
-                // plane normal after rotation (Ry(swivel) * Rx(tilt)) of (0,0,1)
-                let n = [ss * ct, -st, cs * ct];
-                let u = [cs, 0.0, -ss];
-                let v = [ss * st, ct, cs * st];
-                let z0 = focal + dist * 10.0;
-                let dir = [px, py, focal];
-                let denom = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
-                if denom.abs() < 1e-9 {
-                    return None;
-                }
-                let tt = (n[2] * z0) / denom;
-                if tt <= 0.0 {
-                    return None;
-                }
-                let hit = [dir[0] * tt, dir[1] * tt, dir[2] * tt - z0];
-                let su = hit[0] * u[0] + hit[1] * u[1] + hit[2] * u[2];
-                let sv = hit[0] * v[0] + hit[1] * v[1] + hit[2] * v[2];
-                Some((su + w / 2.0, sv + h / 2.0))
-            });
-        }
-        "drop_shadow" => {
-            let c = color(e, "color", cx);
-            let op = f(e, "opacity", cx) / 100.0;
-            let dir = (f(e, "direction", cx) as f64).to_radians();
-            let dist = f(e, "distance", cx) as f64 * cx.px_scale as f64;
-            let soft = f(e, "softness", cx) * cx.px_scale * 0.5;
-            let only = b(e, "only");
-            let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
-            let lc = dec([c[0], c[1], c[2]]);
-            let mut sh = img.transformed(img.w, img.h, &Affine::translate(dx, dy));
-            sh.px.par_chunks_mut(4).for_each(|p| {
-                let a = p[3] * op;
-                p[0] = lc[0] * a;
-                p[1] = lc[1] * a;
-                p[2] = lc[2] * a;
-                p[3] = a;
-            });
-            if soft > 0.3 {
-                gaussian(&mut sh, soft, soft, false);
-            }
-            if !only {
-                crate::blend::composite(&mut sh, img, 1.0, crate::blend::Blend::Normal);
-            }
-            *img = sh;
-        }
         "bevel_alpha" => {
             let th = f(e, "thickness", cx) * cx.px_scale;
             let ang = (f(e, "angle", cx) as f64).to_radians();
@@ -355,30 +224,6 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                     for k in 0..3 {
                         p[k] = (p[k] + shade * p[3]).clamp(0.0, p[3]);
                     }
-                }
-            });
-        }
-        "ultra_key" | "color_key" => key(img, e, cx),
-        "luma_key" => {
-            let th = f(e, "threshold", cx) / 100.0;
-            let cut = f(e, "cutoff", cx) / 100.0;
-            let invert = b(e, "invert");
-            img.px.par_chunks_mut(4).for_each(|p| {
-                if p[3] <= 0.0 {
-                    return;
-                }
-                let l = linear_to_srgb(luma709(p[0] / p[3], p[1] / p[3], p[2] / p[3]).max(0.0));
-                // keying out brights measures Cutoff / Threshold from white: the same ramp, mirrored
-                let l = if invert { 1.0 - l } else { l };
-                let a = if l <= cut {
-                    0.0
-                } else if l >= th.max(cut + 1e-3) {
-                    1.0
-                } else {
-                    (l - cut) / (th - cut).max(1e-3)
-                };
-                for v in p.iter_mut() {
-                    *v *= a;
                 }
             });
         }
@@ -565,54 +410,6 @@ pub(crate) fn crop_px(img: &mut Image, x0: f32, x1: f32, y0: f32, y1: f32, fe: f
                 for v in &mut row[x * 4..x * 4 + 4] {
                     *v *= a;
                 }
-            }
-        }
-    });
-}
-
-pub(crate) fn key(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let ultra = e.effect == "ultra_key";
-    let kc = if ultra { color(e, "key_color", cx) } else { color(e, "color", cx) };
-    let kycc = filmcraft_color::rgb_to_ycbcr(kc[0], kc[1], kc[2], filmcraft_color::Matrix::Bt709);
-    let (tol, soft, spill, output) = if ultra {
-        let tol = 0.05 + f(e, "tolerance", cx) / 100.0 * 0.25 + f(e, "transparency", cx) / 100.0 * 0.05;
-        (tol, 0.05 + f(e, "soften", cx) / 100.0 * 0.2 + f(e, "pedestal", cx) / 100.0 * 0.05, f(e, "spill", cx) / 100.0, choice(e, "output"))
-    } else {
-        (f(e, "tolerance", cx) / 255.0 * 0.6 + 0.01, f(e, "feather", cx) / 50.0 * 0.2 + 0.01, 0.0, 0)
-    };
-    let dom = if kc[1] >= kc[0] && kc[1] >= kc[2] {
-        1
-    } else if kc[2] >= kc[0] {
-        2
-    } else {
-        0
-    };
-    img.px.par_chunks_mut(4).for_each(|p| {
-        if p[3] <= 0.0 {
-            return;
-        }
-        let c = enc([p[0] / p[3], p[1] / p[3], p[2] / p[3]]);
-        let ycc = filmcraft_color::rgb_to_ycbcr(c[0], c[1], c[2], filmcraft_color::Matrix::Bt709);
-        let d = ((ycc[1] - kycc[1]).powi(2) + (ycc[2] - kycc[2]).powi(2)).sqrt() + (ycc[0] - kycc[0]).abs() * 0.15;
-        let alpha = ((d - tol) / soft).clamp(0.0, 1.0);
-        let mut o = c;
-        if spill > 0.0 {
-            let others = (o[(dom + 1) % 3] + o[(dom + 2) % 3]) / 2.0;
-            if o[dom] > others {
-                o[dom] -= (o[dom] - others) * spill;
-            }
-        }
-        let a = p[3] * alpha;
-        let lo = dec(o);
-        match output {
-            1 => {
-                p.copy_from_slice(&[alpha * p[3], alpha * p[3], alpha * p[3], p[3]]);
-            }
-            _ => {
-                p[0] = lo[0] * a;
-                p[1] = lo[1] * a;
-                p[2] = lo[2] * a;
-                p[3] = a;
             }
         }
     });
@@ -1192,7 +989,7 @@ pub fn gaussian(img: &mut Image, sigma_x: f32, sigma_y: f32, repeat_edge: bool) 
 }
 
 /// The box radii [`gaussian`] runs on a `w`×`h` image, per axis (empty: that axis is untouched).
-pub(crate) fn gaussian_boxes(w: usize, h: usize, sigma_x: f32, sigma_y: f32) -> (Vec<u32>, Vec<u32>) {
+pub fn gaussian_boxes(w: usize, h: usize, sigma_x: f32, sigma_y: f32) -> (Vec<u32>, Vec<u32>) {
     // beyond a few image sizes every radius gives the same (flat) result; cap to keep box sizes sane
     let sigma_x = if sigma_x.is_finite() { sigma_x.min(w.max(8) as f32 * 2.0) } else { 0.0 };
     let sigma_y = if sigma_y.is_finite() { sigma_y.min(h.max(8) as f32 * 2.0) } else { 0.0 };
@@ -1337,6 +1134,7 @@ mod tests {
         FxCtx {
             t: Tick::ZERO,
             px_scale: 1.0,
+            mask_scale: 1.0,
             seconds: 0.0,
             timecode: "00:00:01:00",
             clip_name: "x",
@@ -2959,6 +2757,7 @@ mod lumetri_cpu_parity_tests {
         let cx = FxCtx {
             t: Tick::ZERO,
             px_scale: 1.0,
+            mask_scale: 1.0,
             seconds: 0.0,
             timecode: "",
             clip_name: "",
@@ -2999,6 +2798,7 @@ mod lumetri_cpu_parity_tests {
         let cx = FxCtx {
             t: Tick::ZERO,
             px_scale: 1.0,
+            mask_scale: 1.0,
             seconds: 0.0,
             timecode: "",
             clip_name: "",
@@ -3058,6 +2858,7 @@ mod lumetri_cpu_parity_tests {
             env: None,
             frame_rate: 24.0,
             working: filmcraft_color::WorkingSpace::Rec709,
+            mask_scale: 1.0,
         };
         let curve = |pts: Vec<[f32; 2]>| ParamValue::Curve(pts);
         let cases: Vec<(&str, Vec<(&str, ParamValue)>)> = vec![

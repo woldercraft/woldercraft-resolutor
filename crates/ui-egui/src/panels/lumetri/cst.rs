@@ -143,7 +143,7 @@ fn cst_combo(
     let cur_clamped = cur.min(opts.len().saturating_sub(1));
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(ui_label).small().color(t.text_dim));
-        let resp = craft_ui::ComboBox::from_id_salt(("cst", current_panel, ctx.is_secondary, salt, ctx.scope_id, ctx.idx))
+        let resp = crate::legacy_dropdown::Dropdown::from_id_salt(("cst", current_panel, ctx.is_secondary, salt, ctx.scope_id, ctx.idx))
             .selected_text(opts.get(cur_clamped).copied().unwrap_or("Rec. 709"))
             .width(170.0)
             .show_ui(ui, |ui| {

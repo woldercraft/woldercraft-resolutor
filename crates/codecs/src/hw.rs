@@ -190,7 +190,7 @@ impl StreamInfo {
                     if i.codec == NalCodec::H264
                         && i.nal_type(h) == 7
                         && i.parameter_sets.iter().any(|p| p.first() == Some(&h))
-                        && let Ok(sps) = filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(n.get(1..).unwrap_or_default()))
+                        && let Ok(sps) = craft_video::h264::decode::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(n.get(1..).unwrap_or_default()))
                         && (sps.width(), sps.height()) == i.coded
                         && sps.crop_rect() == i.crop
                         && sps.chroma_format_idc == i.chroma_format_idc
@@ -203,7 +203,7 @@ impl StreamInfo {
                     } else if i.codec == NalCodec::Hevc
                         && i.nal_type(h) == 33
                         && i.parameter_sets.iter().any(|p| p.first() == Some(&h))
-                        && let Ok(sps) = filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(n.get(2..).unwrap_or_default()))
+                        && let Ok(sps) = craft_video::hevc::decode::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(n.get(2..).unwrap_or_default()))
                         && (sps.width, sps.height) == i.coded
                         && sps.crop_rect() == i.crop
                         && sps.chroma_format_idc == i.chroma_format_idc
@@ -288,7 +288,7 @@ impl NalStreamInfo {
         if sets.len() == nsps {
             return Err(CodecError::Decode("avcC has no PPS".into()));
         }
-        let sps = filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(sps_nal.get(1..).unwrap_or_default()))
+        let sps = craft_video::h264::decode::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(sps_nal.get(1..).unwrap_or_default()))
             .map_err(|e| CodecError::Decode(e.to_string()))?;
         let crop = sps.crop_rect();
         let vui = sps.vui.clone().unwrap_or_default();
@@ -334,7 +334,7 @@ impl NalStreamInfo {
         if !sets.iter().any(|n| nal_type(n) == Some(32)) || !sets.iter().any(|n| nal_type(n) == Some(34)) {
             return Err(CodecError::Decode("hvcC lacks a VPS or PPS".into()));
         }
-        let sps = filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(sps_nal.get(2..).unwrap_or_default()))
+        let sps = craft_video::hevc::decode::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(sps_nal.get(2..).unwrap_or_default()))
             .map_err(|e| CodecError::Decode(e.to_string()))?;
         let crop = sps.crop_rect();
         let vui = sps.vui.clone().unwrap_or_default();

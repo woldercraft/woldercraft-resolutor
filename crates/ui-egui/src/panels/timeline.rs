@@ -24,7 +24,9 @@ use crate::icons::{self, Icon};
 use crate::state::{ThumbnailMode, TimelineView, Tool, WaveformStyle};
 use crate::theme::Tokens;
 
-use super::timeline_hit::{EDGE_PX, EdgeKind, Grab, edge_geometry, grab_at, marker_at, marker_range_rect, marker_rect, marker_under_pointer, work_area_rect};
+use super::timeline_hit::{
+    EDGE_PX, EdgeKind, Grab, edge_geometry, grab_at, hit_secondary, marker_at, marker_range_rect, marker_rect, marker_under_pointer, work_area_rect,
+};
 pub use super::timeline_hit::{Hit, ROLL_PX, hit, selection_trim_kind};
 
 mod clips;
@@ -100,6 +102,17 @@ pub struct SilencePreview {
     pub total_seconds: f64,
 }
 
+/// Cache key for [`SampleMatchPreview`].
+pub type SampleMatchKey = (String, i64, i64, i64, bool, Option<(i64, i64)>, Vec<u64>);
+
+/// Preview of audio sample match ranges on the timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleMatchPreview {
+    pub key: SampleMatchKey,
+    pub ranges: Vec<TimeRange>,
+    pub total_seconds: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingMove {
     pub clips: Arc<Vec<ClipId>>,
@@ -142,6 +155,10 @@ pub struct TlState {
     pub silence_preview: Option<SilencePreview>,
     pub silence_change_time: Option<f64>,
     pub silence_last_key: Option<(i64, i64, i64, i64, bool, Option<(i64, i64)>)>,
+    pub sample_match_preview: Option<SampleMatchPreview>,
+    pub sample_match_change_time: Option<f64>,
+    pub sample_match_last_key: Option<SampleMatchKey>,
+    sample_match_waveforms: Option<(String, u64, Arc<Vec<Vec<f32>>>)>,
     /// Whether the approaching-limit warning toast/status has been shown for the current selection.
     pub fast_mode_warned: bool,
     /// Whether the auto-activated Fast Selection Mode toast/status has been shown for the current selection.
@@ -178,6 +195,7 @@ impl TlState {
         self.duplicates = None;
         self.duplicates_pending = None;
         self.duplicates_done = Default::default();
+        self.sample_match_waveforms = None;
     }
 
     /// Force a full rebuild of every cached timeline waveform (media items and nested sequences).
@@ -270,7 +288,11 @@ pub enum Drag {
     },
     Slip {
         clip: ClipId,
+        /// The media delta `timeline.slip` gets on release (it clamps it at the media's ends).
         delta: Tick,
+        /// What the Slip Monitor shows for `delta` (`timeline.slipPreview`), worked out when the
+        /// delta changes; `None` when it can't be (the Program monitor then stays as it is).
+        preview: Option<Arc<Value>>,
     },
     Slide {
         clip: ClipId,
@@ -412,6 +434,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     app.tl.layout = Some(layout.clone());
     let visible = (layout.tick_at(content.min.x), layout.tick_at(content.max.x));
     update_silence_preview(app, &ctx, &layout, visible, seq_id);
+    update_sample_match_preview(app, &ctx, &layout, visible, seq_id);
 
     // ---- backgrounds
     painter.rect_filled(Rect::from_min_max(pos2(content.min.x, content.min.y), content.max), 0.0, t.tl_bg);
@@ -447,6 +470,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // ---- clips
     draw_clips(app, &ctx, &painter, seq, seq_id, &rows, &layout, content, vclip, aclip, rate, t);
     paint_silence_preview(&painter, &layout, content, app);
+    paint_sample_match_preview(&painter, &layout, content, app);
 
     // An existing clip dragged past the outer row previews its new destination (#1187).
     if let Some(Drag::Move { clips, offset, new_track: Some((kind, band)), .. }) = app.tl.drag.clone() {
@@ -1055,6 +1079,32 @@ mod trim_preview_tests {
         preview_drag(&app, &seq, &mut out, &mut edited);
         assert!(edited.is_empty() && out.contains_key(&left.id));
     }
+
+    #[test]
+    fn a_slip_draws_the_clip_and_its_partners_from_the_slipped_media_in_place() {
+        let (mut app, seq) = demo();
+        let clip = seq.video_tracks[0].items.iter().find(|i| i.link.is_some()).unwrap().clone();
+        let delta = Tick(filmcraft_time::TICKS_PER_SECOND / 5);
+        let preview = crate::panels::slip_monitor::preview(&app, clip.id, delta);
+        let applied = Tick(preview.as_ref().unwrap()["delta"].as_i64().unwrap());
+        assert_ne!(applied, Tick::ZERO, "the demo clip has media to slip into");
+        app.tl.drag = Some(Drag::Slip { clip: clip.id, delta, preview });
+        let (mut out, mut edited) = (HashMap::new(), HashMap::new());
+        preview_drag(&app, &seq, &mut out, &mut edited);
+        assert!(out.is_empty(), "nothing moves or changes length");
+        let partners = filmcraft_engine::commands::with_links(&app.session, &[clip.id]);
+        let sound: Vec<ClipId> = partners.iter().copied().filter(|c| seq.audio_tracks.iter().any(|t| t.item(*c).is_some())).collect();
+        assert!(!sound.is_empty(), "the demo clip has linked sound");
+        for c in &sound {
+            let was = seq.find_item(*c).unwrap().1;
+            let shown = &edited[c];
+            assert_eq!((shown.start, shown.duration), (was.start, was.duration));
+            assert_eq!(shown.source_in, was.source_in + applied, "the sound's waveform follows the slip");
+        }
+        // the picture's thumbnails would be a decode per position: they keep the clip's media
+        assert!(!edited.contains_key(&clip.id));
+        assert_eq!(edited.len(), sound.len());
+    }
 }
 
 /// #1424: dragging a clip edge must not squeeze the waveform into the new clip width. The render
@@ -1502,6 +1552,177 @@ fn paint_silence_preview(p: &egui::Painter, layout: &Layout, content: Rect, app:
         if draw_x1 - draw_x0 > 36.0 {
             let sec = r.duration.0 as f64 / TICKS_PER_SECOND as f64;
             p.text(pos2((draw_x0 + draw_x1) * 0.5, content.min.y + 12.0), Align2::CENTER_CENTER, format!("−{sec:.2}s"), Tokens::ui(10.5), Color32::WHITE);
+        }
+    }
+}
+
+fn clear_sample_match_preview(app: &mut FilmcraftApp) {
+    if app.tl.sample_match_preview.is_some() || app.tl.sample_match_change_time.is_some() || app.tl.sample_match_last_key.is_some() {
+        app.tl.sample_match_preview = None;
+        app.tl.sample_match_change_time = None;
+        app.tl.sample_match_last_key = None;
+    }
+}
+
+fn update_sample_match_preview(app: &mut FilmcraftApp, ctx: &egui::Context, _layout: &Layout, visible: (Tick, Tick), seq_id: ItemId) {
+    let Some(d) = app.ui.clip_dialog.as_ref() else {
+        clear_sample_match_preview(app);
+        app.tl.sample_match_waveforms = None;
+        return;
+    };
+    if !d.command.ends_with(".matchAudioSample") {
+        clear_sample_match_preview(app);
+        app.tl.sample_match_waveforms = None;
+        return;
+    }
+
+    let p = &d.params;
+    let specs = filmcraft_engine::sample_match::parse_sample_specs(p);
+    if specs.is_empty() {
+        clear_sample_match_preview(app);
+        app.tl.sample_match_waveforms = None;
+        return;
+    }
+
+    let raw_sim = p
+        .get("similarity")
+        .and_then(Value::as_f64)
+        .map(|v| if v > 1.0 { (v / 100.0) as f32 } else { v as f32 })
+        .unwrap_or(app.session.prefs.sample_match.similarity);
+    let pre_pad = p.get("prePad").and_then(Value::as_i64).map(|v| v as usize).unwrap_or(app.session.prefs.sample_match.pre_pad);
+    let post_pad = p.get("postPad").and_then(Value::as_i64).map(|v| v as usize).unwrap_or(app.session.prefs.sample_match.post_pad);
+    let is_clip = d.command.starts_with("clip.");
+    let scope = p.get("previewScope").and_then(Value::as_str).unwrap_or(if is_clip { "all" } else { "visible" });
+    let is_all = scope == "all";
+    let whole_seq = p.get("allSequence").and_then(Value::as_bool).unwrap_or(!is_clip);
+
+    const MAX_PREVIEW_SPAN: Tick = Tick(5 * 60 * filmcraft_time::TICKS_PER_SECOND);
+    let bounds = if is_all {
+        let seq_dur = app.session.active_sequence().map(|q| q.duration()).unwrap_or(Tick::ZERO);
+        if seq_dur > MAX_PREVIEW_SPAN {
+            let start = Tick(visible.0.0.saturating_sub(60 * filmcraft_time::TICKS_PER_SECOND).max(0));
+            Some(TimeRange::from_bounds(start, start + MAX_PREVIEW_SPAN))
+        } else {
+            None
+        }
+    } else {
+        Some(TimeRange::from_bounds(visible.0, visible.1))
+    };
+
+    let clips: Vec<ClipId> = if whole_seq {
+        Vec::new()
+    } else {
+        p.get("clips")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_u64().map(ClipId)).collect())
+            .unwrap_or_default()
+    };
+    let clip_u64s: Vec<u64> = clips.iter().map(|c| c.0).collect();
+    let samples_sig = p.get("samples").map(Value::to_string).unwrap_or_default();
+
+    let key: SampleMatchKey = (
+        samples_sig.clone(),
+        (raw_sim * 1000.0).round() as i64,
+        pre_pad as i64,
+        post_pad as i64,
+        is_all,
+        bounds.map(|b| (b.start.0, b.duration.0)),
+        clip_u64s,
+    );
+
+    let now = ctx.input(|i| i.time);
+    if app.tl.sample_match_last_key.as_ref() != Some(&key) {
+        app.tl.sample_match_last_key = Some(key);
+        app.tl.sample_match_change_time = Some(now);
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    }
+
+    if let Some(t_change) = app.tl.sample_match_change_time {
+        if now - t_change < 0.25 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        app.tl.sample_match_change_time = None;
+
+        let epoch = app.session.document_epoch;
+        let waveforms = if let Some((cached_sig, cached_epoch, wf)) = &app.tl.sample_match_waveforms
+            && cached_sig == &samples_sig
+            && *cached_epoch == epoch
+        {
+            wf.clone()
+        } else {
+            match filmcraft_engine::sample_match::load_sample_waveforms(&app.session, &specs) {
+                Ok(wf) => {
+                    let arc = Arc::new(wf);
+                    app.tl.sample_match_waveforms = Some((samples_sig, epoch, arc.clone()));
+                    arc
+                }
+                Err(_) => {
+                    app.tl.sample_match_preview = None;
+                    return;
+                }
+            }
+        };
+
+        let clips_slice = if clips.is_empty() { None } else { Some(clips.as_slice()) };
+        if let Ok(ranges) = filmcraft_engine::sample_match::detect_sample_matches_with_waveforms(
+            &app.session,
+            seq_id,
+            bounds,
+            clips_slice,
+            &waveforms,
+            raw_sim,
+            pre_pad,
+            post_pad,
+        ) {
+            let total_ticks: i64 = ranges.iter().map(|r| r.duration.0).sum();
+            let total_seconds = total_ticks as f64 / filmcraft_time::TICKS_PER_SECOND as f64;
+            app.tl.sample_match_preview = Some(SampleMatchPreview { key, ranges, total_seconds });
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn paint_sample_match_preview(p: &egui::Painter, layout: &Layout, content: Rect, app: &FilmcraftApp) {
+    let Some(prev) = &app.tl.sample_match_preview else { return };
+    let Some(d) = app.ui.clip_dialog.as_ref().filter(|d| d.command.ends_with(".matchAudioSample")) else {
+        return;
+    };
+    let action = d.params.get("action").and_then(Value::as_str).unwrap_or("cutAndGroup");
+    let is_group = action == "cutAndGroup";
+    let (fill, cut_stroke) = if is_group {
+        (Color32::from_rgba_unmultiplied(240, 175, 35, 65), Stroke::new(1.5, Color32::from_rgb(255, 195, 50)))
+    } else {
+        (Color32::from_rgba_unmultiplied(235, 45, 45, 65), Stroke::new(1.5, Color32::from_rgb(255, 65, 65)))
+    };
+
+    for r in &prev.ranges {
+        let x0 = layout.x_of(r.start);
+        let x1 = layout.x_of(r.end());
+        if x1 < content.min.x || x0 > content.max.x {
+            continue;
+        }
+        let draw_x0 = x0.max(content.min.x);
+        let draw_x1 = x1.min(content.max.x);
+        if draw_x1 > draw_x0 {
+            let rect = Rect::from_min_max(pos2(draw_x0, content.min.y), pos2(draw_x1, content.max.y));
+            p.rect_filled(rect, 0.0, fill);
+        }
+        if x0 >= content.min.x && x0 <= content.max.x {
+            p.line_segment([pos2(x0, content.min.y), pos2(x0, content.max.y)], cut_stroke);
+            p.line_segment([pos2(x0 - 3.0, content.min.y), pos2(x0 + 3.0, content.min.y + 6.0)], cut_stroke);
+            p.line_segment([pos2(x0 - 3.0, content.max.y), pos2(x0 + 3.0, content.max.y - 6.0)], cut_stroke);
+        }
+        if x1 >= content.min.x && x1 <= content.max.x {
+            p.line_segment([pos2(x1, content.min.y), pos2(x1, content.max.y)], cut_stroke);
+            p.line_segment([pos2(x1 + 3.0, content.min.y), pos2(x1 - 3.0, content.min.y + 6.0)], cut_stroke);
+            p.line_segment([pos2(x1 + 3.0, content.max.y), pos2(x1 - 3.0, content.max.y - 6.0)], cut_stroke);
+        }
+        if draw_x1 - draw_x0 > 36.0 {
+            let sec = r.duration.0 as f64 / TICKS_PER_SECOND as f64;
+            let text = if is_group { format!("{sec:.2}s") } else { format!("−{sec:.2}s") };
+            p.text(pos2((draw_x0 + draw_x1) * 0.5, content.min.y + 12.0), Align2::CENTER_CENTER, text, Tokens::ui(10.5), Color32::WHITE);
         }
     }
 }

@@ -336,6 +336,7 @@ pub(crate) fn apply_layout(v: &mut Vec<CommandSpec>) {
                 "clip.fillFrame",
                 "clip.audioGain",
                 "clip.removeSilence",
+                "clip.matchAudioSample",
                 "clip.breakoutToMono",
                 "clip.extractAudio",
             ],

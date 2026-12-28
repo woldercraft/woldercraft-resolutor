@@ -97,16 +97,9 @@ fn band(r: &Row) -> Rect {
 pub fn header_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, r: &Row, rect: Rect, visible: Rect, label: &str, t: &Tokens) {
     let Some(tr) = seq.track(r.track) else { return };
     let showing = app.ui.timeline.track_lanes.get(&r.track.0).cloned();
-    let resp = crate::widgets::icon_toggle(
-        ui,
-        rect.intersect(visible),
-        Icon::Keyframe,
-        showing.is_some(),
-        t,
-        egui::Id::unique(("lanebtn", r.track.0)),
-        Some(LANE_COL),
-    )
-    .on_hover_text(tl!("Show Keyframes"));
+    let resp =
+        crate::widgets::icon_toggle_clipped(ui, rect, visible, Icon::Keyframe, showing.is_some(), t, egui::Id::unique(("lanebtn", r.track.0)), Some(LANE_COL))
+            .on_hover_text(tl!("Show Keyframes"));
     app.auto.add(&format!("timeline.track.{label}.keyframes"), rect, "Show Keyframes");
     let opts = lane_options(tr);
     egui::Popup::menu(&resp).show(|ui| {
@@ -220,7 +213,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layout: &
                 && let Some(d) = dragging
             {
                 // egui ends a drag on Escape: that stop abandons it (#580)
-                if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if !crate::framework::escape_pressed(ui.ctx()) {
                     let nt = layout.tick_at(c.x).max(Tick::ZERO);
                     let nv = denorm(tr, &key, ((b.max.y - c.y) / b.height()).clamp(0.0, 1.0));
                     acts.push(("mixer.moveKeyframe", json!({"strip": r.track.0, "lane": key, "time": d.orig.0, "newTime": nt.0, "value": nv})));

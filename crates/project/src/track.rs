@@ -375,12 +375,23 @@ impl Transition {
     pub fn range(&self) -> TimeRange {
         TimeRange::new(self.start, self.duration)
     }
+    /// Start percentage of the transition effect (0..=1, default 0).
+    pub fn start_pct(&self) -> f64 {
+        self.effect.param("start_pct").and_then(|p| p.value.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0)
+    }
+    /// End percentage of the transition effect (0..=1, default 1).
+    pub fn end_pct(&self) -> f64 {
+        self.effect.param("end_pct").and_then(|p| p.value.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0)
+    }
     /// Progress 0..1 at timeline `t`.
     pub fn progress(&self, t: Tick) -> f64 {
         if self.duration.0 <= 0 {
             return 1.0;
         }
-        (((t - self.start).0 as f64) / self.duration.0 as f64).clamp(0.0, 1.0)
+        let raw = (((t - self.start).0 as f64) / self.duration.0 as f64).clamp(0.0, 1.0);
+        let s = self.start_pct();
+        let e = self.end_pct();
+        (s + (e - s) * raw).clamp(0.0, 1.0)
     }
 }
 

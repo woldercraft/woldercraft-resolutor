@@ -71,6 +71,48 @@ pub fn apply_scaled(e: &EffectInstance, a: &Image, b: &Image, p: f32, scale: f32
         .unwrap_or_else(|| paint(t.w, t.h, |x, y| mix(t.sa(x, y), t.sb(x, y), p)))
 }
 
+/// Transition ids that the GPU `PushStage` executes directly without falling back to the CPU.
+pub fn gpu_supports(id: &str) -> bool {
+    matches!(
+        id,
+        "push"
+            | "slide"
+            | "linear_wipe"
+            | "soft_wipe"
+            | "clock_wipe"
+            | "radial_wipe"
+            | "iris_round"
+            | "iris_box"
+            | "iris_diamond"
+            | "iris_cross"
+            | "barn_doors"
+            | "inset"
+            | "cross_zoom"
+            | "page_peel"
+            | "cube_spin"
+            | "film_dissolve"
+            | "additive_dissolve"
+            | "non_additive_dissolve"
+            | "dip_to_color"
+            | "venetian_blinds"
+            | "checker_wipe"
+            | "gradient_wipe"
+            | "flip_over"
+            | "split"
+            | "center_split"
+            | "band_slide"
+            | "whip"
+            | "glitch"
+            | "flash"
+            | "zoom_blur"
+            | "directional_blur_transition"
+            | "flare"
+            | "light_leak"
+            | "blur_dissolve"
+            | "glow"
+    )
+}
+
 /// Audio crossfade gains (out, in) for progress p.
 pub fn audio_gains(kind: &str, p: f32) -> (f32, f32) {
     match kind {

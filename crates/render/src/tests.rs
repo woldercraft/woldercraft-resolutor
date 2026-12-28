@@ -264,6 +264,51 @@ fn push_plan_preserves_reference_track_order_and_reverse() {
 }
 
 #[test]
+fn all_gpu_supported_transitions_plan_as_transition_step() {
+    let (mut p, red, ocean, seq, map) = setup();
+    let a = place(&mut p, seq, 0, red, 0, 24);
+    let b = place(&mut p, seq, 0, ocean, 24, 24);
+    let rate = FrameRate::FPS_24;
+    let ids = [
+        "push",
+        "slide",
+        "linear_wipe",
+        "soft_wipe",
+        "clock_wipe",
+        "radial_wipe",
+        "iris_round",
+        "iris_box",
+        "iris_diamond",
+        "iris_cross",
+        "barn_doors",
+        "inset",
+        "cross_zoom",
+        "page_peel",
+        "cube_spin",
+    ];
+    for id in ids {
+        let s = p.sequence_mut(seq).unwrap();
+        s.video_tracks[0].transitions = vec![filmcraft_project::Transition {
+            id: filmcraft_project::TransitionId(1000),
+            effect: filmcraft_project::find_effect(id).unwrap().instance(),
+            start: rate.tick_of(18),
+            duration: rate.tick_of(12),
+            from: Some(a),
+            to: Some(b),
+            align: Default::default(),
+            reverse: false,
+        }];
+        let plan = plan::plan_frame(&p, seq, rate.tick_of(24), RenderOptions::default(), plan::DeviceCaps::ALL, &map);
+        let has_step = matches!(
+            &plan,
+            plan::FramePlan::Composite { steps, .. }
+                if steps.iter().any(|st| matches!(st, plan::PlanStep::Transition { effect, .. } if effect.effect == id))
+        );
+        assert!(has_step, "{id} should plan as PlanStep::Transition");
+    }
+}
+
+#[test]
 fn morph_cut_frames_render_on_the_cpu_with_the_morph() {
     // the GPU compositor can only cross-fade layers: a Morph Cut frame is planned whole on the
     // CPU, so preview and export show the optical-flow morph, not a dissolve

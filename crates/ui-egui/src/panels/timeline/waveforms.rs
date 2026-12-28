@@ -269,11 +269,11 @@ fn request_sequence_peaks(app: &mut FilmcraftApp, ctx: &egui::Context, item: Ite
         let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let seq = project.sequence(item)?;
             let sr = seq.settings.sample_rate.max(1);
-            let total = seq.duration().to_units_floor(sr as i64).max(0) as usize;
             // one peak per 256 samples at 48 kHz, whatever the sequence's own rate
             let bucket = ((256u64 * sr as u64) / 48_000).max(1) as usize;
+            let total = seq.duration().to_units_floor(sr as i64).max(0).min(MAX_PEAKS.saturating_mul(bucket) as i64) as usize;
             let chunk = (bucket * 750).max(1);
-            let cap = total / bucket + 1;
+            let cap = (total / bucket + 1).min(INITIAL_PEAKS);
             let mut ch0 = Vec::with_capacity(cap);
             let mut ch1 = Vec::with_capacity(cap);
             let mut has_stereo = false;
@@ -315,6 +315,12 @@ fn request_sequence_peaks(app: &mut FilmcraftApp, ctx: &egui::Context, item: Ite
     have
 }
 
+/// Most peaks one waveform keeps (16 Mi pairs, 128 MiB: over 24 hours of audio), and how many it
+/// reserves up front. The length comes from the project or the file's header, so it must not
+/// size an allocation.
+const MAX_PEAKS: usize = 1 << 24;
+const INITIAL_PEAKS: usize = 1 << 16;
+
 /// Min/max peaks (one per 256 samples at 48 kHz) of audio stream `stream` of `src`, `dur` long.
 ///
 /// Decodes all channels (preserving L/R for stereo display, and folding extra channels into the
@@ -323,8 +329,8 @@ fn request_sequence_peaks(app: &mut FilmcraftApp, ctx: &egui::Context, item: Ite
 /// transient decode errors are not permanently cached as silence.
 pub(super) fn source_peaks(src: &dyn filmcraft_media::MediaSource, stream: usize, dur: Tick) -> Option<WaveformPeaks> {
     let sr = 48_000u32;
-    let total = dur.to_units_floor(sr as i64).max(0) as usize;
-    let cap = total / 256 + 1;
+    let total = dur.to_units_floor(sr as i64).max(0).min(MAX_PEAKS.saturating_mul(256) as i64) as usize;
+    let cap = (total / 256 + 1).min(INITIAL_PEAKS);
     let mut channels: Vec<Vec<(f32, f32)>> = Vec::new();
     let chunk = 48_000usize;
     let mut s = 0usize;
@@ -520,5 +526,17 @@ mod tests {
         assert_eq!(wp.len(), 1);
         assert_eq!(wp[0], (-0.6, 0.8));
         assert!((wp.max_peak - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_source_claiming_an_absurd_duration_does_not_size_the_peak_buffer() {
+        let src = filmcraft_media::generators::GeneratorSource::new(
+            filmcraft_media::Generator::ColorMatte { color: [0.0; 4] },
+            16,
+            16,
+            filmcraft_time::FrameRate::FPS_24,
+            Tick(i64::MAX / 8),
+        );
+        assert!(source_peaks(&src, 0, Tick(i64::MAX / 8)).map_or(0, |p| p.combined.len()) <= super::MAX_PEAKS);
     }
 }

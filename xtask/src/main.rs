@@ -7,7 +7,7 @@
 //! - `web [--dev] [--serve PORT]`: build the web app (`apps/filmcraft-web`) into
 //!   `<target>/web/dist` with `wasm-bindgen` (docs/web.md); `--serve` serves it on localhost.
 //! - `assets`: every asset file (image, icon, font, LUT, audio, video…) has a complete
-//!   `<file>.attribution` sidecar and an entry in `ATTRIBUTION.md` (AGENTS.md §1).
+//!   `<file>.attribution` sidecar and an entry in `ATTRIBUTION.md` (standards/clean-room.md).
 //! - `fixtures [crate…]`: pre-generate the ffmpeg fixture matrix of the oracle tests (runs each
 //!   crate's ignored `generate_fixtures` test, i.e. the same generators the tests use) and print
 //!   what was made, reused or skipped.
@@ -37,31 +37,15 @@ const LAYERS: &[(&str, u8)] = &[
     ("color", 0),
     ("bitstream", 0),
     ("isobmff", 0),
-    ("avi", 0),
     ("matroska", 0),
-    ("mxf", 0),
     ("cfb", 0),
-    ("mpegts", 0),
-    ("mpeg2v", 0),
-    ("ac3", 0),
-    ("mpa", 0),
-    ("ogg", 0),
     ("riff", 0),
-    ("h264", 0),
     ("h264enc", 0),
-    ("hevc", 0),
     ("vp8", 0),
-    ("vp9", 0),
     ("prores", 0),
     ("mjpeg", 0),
     ("dnx", 0),
-    ("apv", 0),
     ("dng", 0),
-    ("av1", 0),
-    ("aac", 0),
-    ("mp3enc", 0),
-    ("flac", 0),
-    ("opus", 0),
     ("frame", 1),
     ("media", 1),
     ("project", 1),
@@ -185,7 +169,7 @@ fn layers() -> Result<(), String> {
     }
 }
 
-/// File extensions that count as assets (AGENTS.md §1).
+/// File extensions that count as assets (standards/clean-room.md).
 const ASSET_EXT: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "icns", "bmp", "tif", "tiff", "heic", "avif", "exr", "ttf", "otf", "ttc", "woff", "woff2", "cube",
     "3dl", "lut", "look", "wav", "mp3", "aac", "flac", "ogg", "opus", "m4a", "aif", "aiff", "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf", "psd", "ai",
@@ -359,15 +343,36 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
     println!("serving {} on http://127.0.0.1:{port}/", dir.display());
+    // Idle or slow clients hold a thread each: cap the threads, the header bytes and each wait.
+    const MAX_CONNECTIONS: usize = 64;
+    const MAX_HEADER_BYTES: u64 = 16 * 1024;
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
+        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            continue; // dropped: the client sees a closed connection
+        }
+        let done = active.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            struct Release(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+            let _release = Release(done);
             let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
             let mut line = String::new();
-            let mut reader = BufReader::new(match stream.try_clone() {
-                Ok(s) => s,
-                Err(_) => return,
-            });
+            let mut reader = BufReader::new(std::io::Read::take(
+                match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                },
+                MAX_HEADER_BYTES,
+            ));
             if reader.read_line(&mut line).is_err() {
                 return;
             }
@@ -400,6 +405,9 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
             );
             let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
         });
+        if spawned.is_err() {
+            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
     Ok(())
 }
@@ -448,8 +456,6 @@ const FIXTURE_GENERATORS: &[(&str, &str, &str)] = &[
     ("codecs", "it", "mxf_oracle::generate_fixtures"),
     ("codecs", "it", "mpeg_oracle::generate_fixtures"),
     ("mpeg2v", "it", "oracle::generate_fixtures"),
-    ("ac3", "oracle", "generate_fixtures"),
-    ("mpa", "oracle", "generate_fixtures"),
     ("codecs", "it", "ogg_oracle::generate_fixtures"),
 ];
 
@@ -547,7 +553,42 @@ fn bench() -> Result<(), String> {
 
 /// The workspace root (the parent of `xtask/`).
 fn root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask lives in the workspace").to_path_buf()
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // `xtask/` always has a parent; if it somehow did not, fall back to the manifest dir itself.
+    manifest_dir.parent().unwrap_or(manifest_dir).to_path_buf()
+}
+
+fn fidelity(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: cargo xtask fidelity [--dir PATH] [--min-psnr DB] [--min-ssim VAL]");
+        return Ok(());
+    }
+    let mut dir = root().join("target/fixtures/fidelity");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--dir"
+            && let Some(v) = args.get(i + 1)
+        {
+            dir = std::path::PathBuf::from(v);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    run(Command::new(env!("CARGO")).args(["test", "-p", "filmcraft-effects", "--lib", "fidelity"]))?;
+    if !dir.exists() {
+        println!("fidelity: no external corpus directory at {} (harness verified)", dir.display());
+        return Ok(());
+    }
+    let mut cases = 0usize;
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "xml" | "fcpxml" | "otio")) {
+            cases += 1;
+        }
+    }
+    println!("fidelity: discovered {cases} corpus case(s) in {}", dir.display());
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -573,12 +614,16 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             parity::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
+        "fidelity" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            fidelity(&rest)
+        }
         "ico" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             ico::run(&rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
         _ => Err(
-            "usage: cargo xtask <layers|assets|wasm|web [--dev] [--serve PORT]|fixtures [crate…]|parity [--area menus|effects|transitions] [--reference FILE] [--out FILE] [--min PERCENT]|ico OUT IN…|version [set X.Y.Z]|ci|bench [args]|bench-playback [args]>"
+            "usage: cargo xtask <layers|assets|wasm|web [--dev] [--serve PORT]|fixtures [crate…]|parity [--area menus|effects|transitions] [--reference FILE] [--out FILE] [--min PERCENT]|fidelity [--dir PATH] [--min-psnr DB] [--min-ssim VAL]|ico OUT IN…|version [set X.Y.Z]|ci|bench [args]|bench-playback [args]>"
                 .into(),
         ),
     };

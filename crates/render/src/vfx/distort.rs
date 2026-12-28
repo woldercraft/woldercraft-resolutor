@@ -37,6 +37,7 @@ pub(crate) fn h_inverse(m: &H3) -> Option<H3> {
     Some([co[0] / det, co[3] / det, co[6] / det, co[1] / det, co[4] / det, co[7] / det, co[2] / det, co[5] / det, co[8] / det])
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn h_apply(m: &H3, x: f64, y: f64) -> Option<(f64, f64)> {
     let w = m[6] * x + m[7] * y + m[8];
@@ -44,21 +45,6 @@ pub(crate) fn h_apply(m: &H3, x: f64, y: f64) -> Option<(f64, f64)> {
         return None;
     }
     Some(((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w))
-}
-
-/// Corner Pin: the layer's corners moved to four points (a projective warp).
-pub fn corner_pin(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let (w, h) = (img.w as f64, img.h as f64);
-    let q = [pv(e, "upper_left", cx, img), pv(e, "upper_right", cx, img), pv(e, "lower_right", cx, img), pv(e, "lower_left", cx, img)];
-    let ident = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];
-    if q.iter().zip(&ident).all(|(a, b)| (*a - *b).length() < 1e-6) {
-        return;
-    }
-    let Some(inv) = h_inverse(&square_to_quad(q)) else { return };
-    warp_opt(img, |x, y| {
-        let (u, v) = h_apply(&inv, x, y)?;
-        (u >= -1e-3 && v >= -1e-3 && u <= 1.0 + 1e-3 && v <= 1.0 + 1e-3).then_some((u * w, v * h))
-    });
 }
 
 /// Magnify (and Magnify (Legacy)): a circular or square loupe.
@@ -91,25 +77,6 @@ pub fn magnify(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                 p[i] += (out[i] - p[i]) * k;
             }
         }
-    });
-}
-
-/// Spherize: wraps the layer around a sphere of the given radius (centre magnified 2×).
-pub fn spherize(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let r = (fv(e, "radius", cx) * cx.px_scale) as f64;
-    if r < 0.5 {
-        return;
-    }
-    let c = pv(e, "center", cx, img);
-    warp(img, |x, y| {
-        let (dx, dy) = (x - c.x, y - c.y);
-        let d = dx.hypot(dy);
-        if d >= r || d < 1e-9 {
-            return (x, y);
-        }
-        let n = d / r;
-        let k = 1.0 - 0.5 * (1.0 - n * n).sqrt();
-        (c.x + dx * k, c.y + dy * k)
     });
 }
 
@@ -244,6 +211,7 @@ pub fn transform_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         let cx2 = FxCtx {
             t,
             px_scale: cx.px_scale,
+            mask_scale: cx.mask_scale,
             seconds: cx.seconds + k * span,
             timecode: cx.timecode,
             clip_name: cx.clip_name,
@@ -288,22 +256,25 @@ pub fn grow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 }
 
 /// Accumulate `n` renders of `f(img, k)` for k in −0.5..0.5 (simple motion blur).
-fn motion_blurred(img: &mut Image, n: usize, f: impl Fn(&mut Image, f64) + Sync) {
+/// Reuses one source and one working buffer sequentially across the `n` sub-samples so 4K
+/// frames do not allocate `n` full-frame clones at once.
+fn motion_blurred(img: &mut Image, n: usize, f: impl Fn(&mut Image, f64)) {
     if n <= 1 {
         f(img, 0.0);
         return;
     }
-    let src = img.clone();
-    let parts: Vec<Image> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let mut c = src.clone();
-            f(&mut c, i as f64 / (n - 1) as f64 - 0.5);
-            c
-        })
-        .collect();
+    let (w, h) = (img.w, img.h);
+    let src = std::mem::replace(img, Image::new(w, h));
     let inv = 1.0 / n as f32;
-    img.px.par_iter_mut().enumerate().for_each(|(i, v)| *v = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
+    let mut work = Image::new(w, h);
+    for i in 0..n {
+        if work.w != w || work.h != h || work.px.len() != src.px.len() {
+            work = Image::new(w, h);
+        }
+        work.px.copy_from_slice(&src.px);
+        f(&mut work, i as f64 / (n - 1) as f64 - 0.5);
+        img.px.par_iter_mut().zip(work.px.par_iter()).for_each(|(a, &p)| *a += p * inv);
+    }
 }
 
 /// Move: the layer slides from Offset From to Offset To across the clip.
@@ -353,7 +324,7 @@ pub fn camera_shake(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let zoom = fv(e, "zoom", cx) as f64 / 100.0;
     let octaves = fv(e, "complexity", cx).clamp(1.0, 6.0) as usize;
     let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
-    let fps = cx.env.map_or(30.0, |env| env.frame_rate());
+    let fps = cx.env.map_or(if cx.frame_rate > 0.0 { cx.frame_rate } else { 30.0 }, |env| env.frame_rate());
     let shake = |t: f64, ch: u64| -> f64 {
         let (mut s, mut a, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
         for o in 0..octaves {
@@ -531,39 +502,4 @@ pub fn auto_align(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         _ => 0.0,
     };
     affine_warp(img, &Affine::translate(dx.round(), dy.round()));
-}
-
-/// Mosaic (and Mosaic (Legacy)): solid blocks; Softness blends towards a smooth interpolation of
-/// the block colours.
-pub fn mosaic(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let bx = fv(e, "horizontal", cx).max(1.0) as usize;
-    let by = fv(e, "vertical", cx).max(1.0) as usize;
-    let soft = (fv(e, "softness", cx) / 100.0).clamp(0.0, 1.0);
-    let (w, h) = (img.w, img.h);
-    let bw = (w as f32 / bx as f32).max(1.0);
-    let bh = (h as f32 / by as f32).max(1.0);
-    let (nx, ny) = ((w as f32 / bw).ceil() as usize, (h as f32 / bh).ceil() as usize);
-    let mut small = Image::new(nx.max(1), ny.max(1));
-    for j in 0..small.h {
-        for i in 0..small.w {
-            let p = img.sample_bilinear_clamped((i as f32 + 0.5) * bw, (j as f32 + 0.5) * bh);
-            let k = (j * small.w + i) * 4;
-            small.px[k..k + 4].copy_from_slice(&p);
-        }
-    }
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let (u, v) = ((x as f32 + 0.5) / bw, (y as f32 + 0.5) / bh);
-            // tile index as in the original Mosaic (pixel x belongs to tile floor(x / bw))
-            let (ti, tj) = ((x as f32 / bw) as usize, (y as f32 / bh) as usize);
-            let sharp = small.get(ti.min(small.w - 1), tj.min(small.h - 1));
-            let p = if soft > 0.0 {
-                let sm = small.sample_bilinear_clamped(u, v);
-                [0, 1, 2, 3].map(|k| sharp[k] + (sm[k] - sharp[k]) * soft)
-            } else {
-                sharp
-            };
-            row[x * 4..x * 4 + 4].copy_from_slice(&p);
-        }
-    });
 }

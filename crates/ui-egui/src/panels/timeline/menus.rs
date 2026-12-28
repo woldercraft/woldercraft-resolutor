@@ -53,13 +53,14 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
         ("Reveal Nested Sequence", "sequence.revealNested"),
         ("Multi-Camera", "clip.multicam"),
     ],
-    &[("Label", "edit.label")],
+    &[("Label", "edit.label"), ("Reveal in Project", "clip.revealInProject")],
     &[("Add Marker", "markers.add")],
     &[
         ("Speed/Duration…", "clip.speedDuration"),
         ("Scene Edit Detection…", "clip.sceneEditDetection"),
         ("Audio Gain…", "clip.audioGain"),
         ("Remove Silence…", "clip.removeSilence"),
+        ("Match Audio Sample…", "clip.matchAudioSample"),
         ("Generate Audio Waveform", "clip.generateAudioWaveform"),
     ],
     &[
@@ -71,7 +72,7 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
         ("Fit to frame", "clip.fitToFrame"),
         ("Fill frame", "clip.fillFrame"),
     ],
-    &[("Reveal in Project", "clip.revealInProject"), ("Join Through Edits", "sequence.joinThroughEdits")],
+    &[("Join Through Edits", "sequence.joinThroughEdits")],
 ];
 
 /// The cut right-clicked on a track (#219): the clip ending there and the clip starting there,
@@ -248,7 +249,14 @@ pub(super) fn run_track_menu(app: &mut FilmcraftApp, ui: &egui::Ui, picked: Opti
 /// The menu of a right-clicked gap: Ripple Delete closes it.
 pub(super) fn gap_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     let label = tl!("Ripple Delete");
-    let r = ui.add_enabled(app.session.state.gap_selection.is_some(), egui::Button::new(label));
+    // greyed out, with the reason on hover, when the gap can't close (a sync-locked track has a
+    // clip in the way, #2960), as in Premiere Pro, instead of doing nothing when clicked
+    let why = filmcraft_engine::find_command("edit.rippleDelete").map_or(Ok(()), |c| (c.enabled)(&app.session)).err();
+    let r = ui.add_enabled(app.session.state.gap_selection.is_some() && why.is_none(), egui::Button::new(label));
+    let r = match why {
+        Some(why) => r.on_disabled_hover_text(why),
+        None => r,
+    };
     app.auto.add("timeline.gapMenu.edit.rippleDelete", r.rect, label);
     if r.clicked() {
         if let Err(e) = crate::menus::invoke(app, ctx, "edit.rippleDelete", json!({})) {

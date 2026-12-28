@@ -414,6 +414,115 @@ fn agree(d: f32) -> f32 {
     1.0 / (1.0 + q * q)
 }
 
+/// Compute a skin-tone salience centroid `(cx, cy)` in working pixels when a warm face/skin region is present.
+fn morph_salience_anchor(img: &Image, s: usize) -> Option<[f32; 2]> {
+    if img.w == 0 || img.h == 0 {
+        return None;
+    }
+    let sf = s.max(1) as f32;
+    let mut sum_w = 0.0f64;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut samples = 0usize;
+    let y0 = img.h / 8;
+    let y1 = (img.h * 7 / 8).max(y0 + 1);
+    let x0 = img.w / 8;
+    let x1 = (img.w * 7 / 8).max(x0 + 1);
+    for y in (y0..y1).step_by(s.max(1)) {
+        for x in (x0..x1).step_by(s.max(1)) {
+            samples += 1;
+            let p = img.get(x, y);
+            let r = p[0].max(0.0);
+            let g = p[1].max(0.0);
+            let b = p[2].max(0.0);
+            if !(r > g && g > b && (r - g) > 0.06 && (r - b) > 0.12 && r > 0.15 && p[3] > 0.5) {
+                continue;
+            }
+            let pr = img.get((x + 1).min(img.w - 1), y);
+            let pd = img.get(x, (y + 1).min(img.h - 1));
+            let grad = (luma(p) - luma(pr)).abs() + (luma(p) - luma(pd)).abs();
+            let w = (grad as f64 + 0.02) * p[3].clamp(0.0, 1.0) as f64;
+            sum_w += w;
+            sum_x += (x as f64 + 0.5) * w;
+            sum_y += (y as f64 + 0.5) * w;
+        }
+    }
+    if sum_w > (samples as f64) * 0.002 { Some([(sum_x / sum_w) as f32 / sf - 0.5, (sum_y / sum_w) as f32 / sf - 0.5]) } else { None }
+}
+
+/// Morph Cut optical-flow interpolation anchored by a central salience/skin-tone centroid shift.
+pub fn interpolate_morph(a: &Image, b: &Image, t: f32) -> Image {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let n = a.w.saturating_mul(a.h).saturating_mul(4);
+    if (a.w, a.h) != (b.w, b.h) || a.w == 0 || a.h == 0 || a.px.len() != n || b.px.len() != n {
+        return a.clone().lerp(b, t);
+    }
+    if t <= 0.0 {
+        return a.clone();
+    }
+    if t >= 1.0 {
+        return b.clone();
+    }
+    let s = a.w.div_ceil(WORK_W).max(1);
+    let anchor_shift = match (morph_salience_anchor(a, s), morph_salience_anchor(b, s)) {
+        (Some(ca), Some(cb)) => {
+            let dx = cb[0] - ca[0];
+            let dy = cb[1] - ca[1];
+            let max_shift = (WORK_W as f32) * 0.25;
+            if dx.hypot(dy) > 0.5 && dx.hypot(dy) < max_shift { [dx, dy] } else { [0.0, 0.0] }
+        }
+        _ => [0.0, 0.0],
+    };
+    let (pa, pb) = (pyramid(work_luma(a, s)), pyramid(work_luma(b, s)));
+    let (Some(ga), Some(gb), Some(mut f01), Some(mut f10)) = (pa.first(), pb.first(), dense_flow(&pa, &pb), dense_flow(&pb, &pa)) else {
+        return a.clone().lerp(b, t);
+    };
+    if anchor_shift[0].abs() > 0.0 || anchor_shift[1].abs() > 0.0 {
+        for (u, v) in f01.uv.iter_mut().zip(f10.uv.iter_mut()) {
+            let mag = u[0].hypot(u[1]);
+            if mag < 0.5 {
+                let blend = 0.25 * (1.0 - mag * 2.0).clamp(0.0, 1.0);
+                u[0] += anchor_shift[0] * blend;
+                u[1] += anchor_shift[1] * blend;
+                v[0] -= anchor_shift[0] * blend;
+                v[1] -= anchor_shift[1] * blend;
+            }
+        }
+    }
+    let ft = flow_at(ga, gb, &f01, &f10, t);
+    let sf = s as f32;
+    let to_work = |v: f32| v / sf - 0.5;
+    let mut out = Image::new(a.w, a.h);
+    out.px.par_chunks_mut(a.w * 4).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let u = ft.sample(to_work(px), to_work(py));
+            let (ux, uy) = (u[0] * sf, u[1] * sf);
+            let (x0, y0) = (px - t * ux, py - t * uy);
+            let (x1, y1) = (px + (1.0 - t) * ux, py + (1.0 - t) * uy);
+            let ua = f01.sample(to_work(x0), to_work(y0));
+            let ub = f10.sample(to_work(x1), to_work(y1));
+            let ka = agree(((ua[0] - u[0]).powi(2) + (ua[1] - u[1]).powi(2)).sqrt());
+            let kb = agree(((ub[0] + u[0]).powi(2) + (ub[1] + u[1]).powi(2)).sqrt());
+            let (wa, wb) = ((1.0 - t) * ka, t * kb);
+            let ca = a.sample_bilinear_clamped(x0, y0);
+            let cb = b.sample_bilinear_clamped(x1, y1);
+            let i = (y * a.w + x) * 4;
+            let (Some(pa), Some(pb)) = (a.px.get(i..i + 4), b.px.get(i..i + 4)) else { continue };
+            let sum = wa + wb;
+            let changed = (luma([pa[0], pa[1], pa[2], 0.0]) - luma([pb[0], pb[1], pb[2], 0.0])).abs().max((pa[3] - pb[3]).abs());
+            let changed = if changed.is_finite() { ((changed - STILL_LUMA) / STILL_LUMA).clamp(0.0, 1.0) } else { 0.0 };
+            let conf = ka.max(kb) * changed;
+            for k in 0..4 {
+                let warped = if sum > 1e-6 { (ca[k] * wa + cb[k] * wb) / sum } else { ca[k] * (1.0 - t) + cb[k] * t };
+                let plain = pa[k] + (pb[k] - pa[k]) * t;
+                o[k] = plain + (warped - plain) * conf;
+            }
+        }
+    });
+    out
+}
+
 /// The frame between `a` (time 0) and `b` (time 1) at `t` (0..1), motion compensated. Frames of
 /// different sizes (or empty ones) fall back to the plain cross-fade.
 pub fn interpolate(a: &Image, b: &Image, t: f32) -> Image {

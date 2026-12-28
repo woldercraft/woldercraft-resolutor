@@ -267,7 +267,7 @@ fn header(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(tl!("Preset:")).size(13.0).color(t.text_dim));
         let shown = if modified { tlf!("{active} (modified)", active) } else { active.clone() };
-        let r = craft_ui::ComboBox::from_id_salt("shortcuts-preset").width(280.0).selected_text(shown).show_ui(ui, |ui| {
+        let r = crate::legacy_dropdown::Dropdown::from_id_salt("shortcuts-preset").width(280.0).selected_text(shown).show_ui(ui, |ui| {
             for name in builtin.iter().chain(custom.iter()) {
                 let r = ui.selectable_label(*name == active && !modified, name);
                 app.auto.add(&format!("shortcuts.preset.{name}"), r.rect, name);
@@ -340,7 +340,7 @@ fn header(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(tl!("Commands:")).size(13.0).color(t.text_dim));
         let cur = app.shortcut_editor.context.clone();
-        let r = craft_ui::ComboBox::from_id_salt("shortcuts-context")
+        let r = crate::legacy_dropdown::Dropdown::from_id_salt("shortcuts-context")
             .width(220.0)
             .selected_text(crate::i18n::t(if cur.is_empty() { APPLICATION } else { &cur }))
             .show_ui(ui, |ui| {
@@ -357,15 +357,18 @@ fn header(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(10.0);
         ui.label(RichText::new(tl!("Show:")).size(13.0).color(t.text_dim));
         let cur_filter = app.shortcut_editor.filter;
-        let fr = craft_ui::ComboBox::from_id_salt("shortcuts-filter").width(150.0).selected_text(crate::i18n::t(cur_filter.label())).show_ui(ui, |ui| {
-            for f in CommandFilter::ALL {
-                let r = ui.selectable_label(cur_filter == f, crate::i18n::t(f.label()));
-                app.auto.add(&format!("shortcuts.filter.{}", f.label()), r.rect, f.label());
-                if r.clicked() {
-                    app.shortcut_editor.filter = f;
+        let fr = crate::legacy_dropdown::Dropdown::from_id_salt("shortcuts-filter").width(150.0).selected_text(crate::i18n::t(cur_filter.label())).show_ui(
+            ui,
+            |ui| {
+                for f in CommandFilter::ALL {
+                    let r = ui.selectable_label(cur_filter == f, crate::i18n::t(f.label()));
+                    app.auto.add(&format!("shortcuts.filter.{}", f.label()), r.rect, f.label());
+                    if r.clicked() {
+                        app.shortcut_editor.filter = f;
+                    }
                 }
-            }
-        });
+            },
+        );
         app.auto.add("shortcuts.filter", fr.response.rect, "Show");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mac = cfg!(target_os = "macos");

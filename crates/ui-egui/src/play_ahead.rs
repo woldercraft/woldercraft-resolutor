@@ -132,9 +132,11 @@ where
     let lead = ((sample_rate as f64 * LEAD_S) as usize).max(BLOCK_FRAMES * 2);
     let ring = Arc::new(Ring::new(lead * ch));
     let mut block = vec![0.0; BLOCK_FRAMES * ch];
-    let prefill_blocks = (lead / (2 * BLOCK_FRAMES)).clamp(1, 4);
     let mut initial_cursor = start;
-    for _ in 0..prefill_blocks {
+    for _ in 0..3 {
+        if ring.len() + block.len() > lead * ch {
+            break;
+        }
         block.fill(0.0);
         mix(initial_cursor, &mut block, ch);
         ring.push(&block);

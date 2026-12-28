@@ -685,6 +685,9 @@ pub struct UiState {
     /// Effect Controls: filter to animated/keyframed parameters only.
     #[serde(default)]
     pub effect_controls_animated_only: bool,
+    /// Effect Controls: selected track ID when inspecting track-level effects (#623).
+    #[serde(default)]
+    pub effect_controls_track: Option<u64>,
     /// Active node ID in the clip's [`filmcraft_project::VfxGraph`] (`VfxNodes` + `EffectControls`).
     #[serde(default)]
     pub vfx_active_node_id: Option<u64>,
@@ -833,6 +836,9 @@ pub struct UiState {
     /// Text panel: active tab ("Transcript" / "Captions" / "Graphics").
     #[serde(default = "captions_tab")]
     pub text_tab: String,
+    /// Script panel: selected document, lined rows, take and in-progress text edits.
+    #[serde(default)]
+    pub script: crate::panels::script::ScriptUi,
     /// Text panel: caption search filter.
     #[serde(default)]
     pub caption_search: String,
@@ -1099,6 +1105,8 @@ pub struct LinkMediaDraft {
     /// Rows the user set offline in this session of the dialog (item ids).
     pub skipped: Vec<u64>,
     pub message: String,
+    /// Original `media.relink` request awaiting explicit review of Script marks.
+    pub pending_script_mark_relink: Option<serde_json::Value>,
 }
 
 impl Default for LinkMediaDraft {
@@ -1119,6 +1127,7 @@ impl Default for LinkMediaDraft {
             candidate: None,
             skipped: vec![],
             message: String::new(),
+            pending_script_mark_relink: None,
         }
     }
 }
@@ -1446,6 +1455,7 @@ impl Default for UiState {
             effect_controls_show_lane: None,
             effect_controls_search: String::new(),
             effect_controls_animated_only: false,
+            effect_controls_track: None,
             vfx_active_node_id: None,
             vfx_viewer_nodes: [None, None],
             vfx_inspector_tab: 0,
@@ -1493,6 +1503,7 @@ impl Default for UiState {
             export: Default::default(),
             project_browser: Default::default(),
             text_tab: captions_tab(),
+            script: Default::default(),
             caption_search: String::new(),
             transcript_sel: None,
             transcript_search: String::new(),

@@ -54,6 +54,23 @@ fn graph_drag_offset(ui: &egui::Ui, response: &egui::Response, previous: egui::V
     }
 }
 
+// A captured dock press may swallow Escape without ending egui's drag.
+fn graph_drag_cancelled(ui: &egui::Ui, response: &egui::Response) -> bool {
+    let id = response.id.with("graph-drag-cancelled");
+    if response.drag_started() {
+        ui.data_mut(|d| d.remove::<bool>(id));
+    }
+    let in_drag = response.dragged() || response.drag_stopped();
+    if in_drag && (crate::framework::escape_pressed(ui.ctx()) || crate::framework::escape_arrived(ui.ctx())) {
+        ui.data_mut(|d| d.insert_temp(id, true));
+    }
+    let cancelled = in_drag && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if response.drag_stopped() {
+        ui.data_mut(|d| d.remove::<bool>(id));
+    }
+    cancelled
+}
+
 /// Whether `k` names a keyframe of the clip `it` (its effect, parameter and media time).
 fn keyframe_exists(it: &TrackItem, k: &KeyframeRef) -> bool {
     let Some(e) = it.effects.get(k.effect) else { return false };
@@ -199,6 +216,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             crate::panels::transition_controls::effect_controls(app, ui, rect, id);
             return;
         }
+        if track_effects_panel(app, ui, rect) {
+            return;
+        }
         crate::dock::placeholder(ui, rect, &t, tl!("(no clip selected)"));
         return;
     };
@@ -265,8 +285,21 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if show_lane {
         ui.painter().rect_filled(lane, 0.0, t.tl_bg);
     }
+    let lane_zoom_id = egui::Id::unique(("ec-lane-zoom", clip.0));
+    let (mut lane_zoom, mut lane_pan): (f32, f32) = ui.data(|d| d.get_temp(lane_zoom_id)).unwrap_or((1.0, 0.0));
+    if show_lane && lane.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::ZERO))) {
+        let delta = ui.input(|i| if i.modifiers.ctrl || i.modifiers.command { i.smooth_scroll_delta.y } else { 0.0 });
+        if delta.abs() > 0.5 {
+            lane_zoom = (lane_zoom * (1.0 + delta * 0.002)).clamp(1.0, 16.0);
+            lane_pan = lane_pan.clamp(0.0, (1.0 - 1.0 / lane_zoom).max(0.0));
+            ui.data_mut(|d| d.insert_temp(lane_zoom_id, (lane_zoom, lane_pan)));
+        }
+    }
     let dur = it.duration.0.max(1) as f64;
-    let lx = |tk: Tick| -> f32 { lane.min.x + (((tk - it.start).0 as f64 / dur) as f32).clamp(0.0, 1.0) * lane.width() };
+    let lx = |tk: Tick| -> f32 {
+        let norm = ((tk - it.start).0 as f64 / dur) as f32;
+        lane.min.x + ((norm - lane_pan) * lane_zoom).clamp(0.0, 1.0) * lane.width()
+    };
     let rate = seq.settings.frame_rate;
     let ruler = Rect::from_min_max(lane.min, pos2(lane.max.x, lane.min.y + RULER_H));
     let bar = Rect::from_min_max(pos2(lane.min.x, ruler.max.y + 4.0), pos2(lane.max.x, ruler.max.y + 4.0 + CLIP_BAR_H));
@@ -311,7 +344,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             order.sort_by_key(|i| !it.effects[*i].def().is_some_and(|d| d.intrinsic));
             let non_intrinsic_order: Vec<usize> =
                 order.iter().copied().filter(|&i| it.effects.get(i).and_then(|e| e.def()).is_some_and(|d| !d.intrinsic)).collect();
-            let active_sel = app.session.state.selected_effect.as_ref().filter(|s| s.clip == clip).and_then(|s| s.index(&it.effects));
+            let active_sel = app.session.state.selected_effect.as_ref().filter(|s| s.clip == clip).and_then(|s| s.resolve_index(it));
             let active_target = active_sel.or_else(|| non_intrinsic_order.first().copied());
             let p_query = app.ui.effect_controls_search.trim().to_string();
             let anim_only = app.ui.effect_controls_animated_only;
@@ -1020,6 +1053,10 @@ pub(crate) fn param_row(
             actions.push(("effects.resetParam".into(), json!({"clip": clip.0, "effect": eff_json, "param": pd.id})));
         }
     }
+    if lane.width() > 4.0 {
+        let y = r.center().y;
+        ui.painter().line_segment([pos2(lane.min.x, y), pos2(lane.max.x, y)], Stroke::new(0.6, t.separator));
+    }
     // keyframes in the lane: draggable diamonds; right-click for interpolation
     if lane.width() > 4.0 && param.is_animated() {
         let y = r.center().y;
@@ -1051,6 +1088,103 @@ pub(crate) fn param_row(
 
 /// The value editor of one parameter row: number, point, checkbox, choice, colour (with the
 /// eyedropper), path or text field. Returns the edited value, if any.
+#[allow(clippy::too_many_arguments)]
+fn sample_gradient_stops(stops: &[filmcraft_project::GradientStop], t: f32) -> [f32; 4] {
+    let Some(first) = stops.first() else { return [0.0, 0.0, 0.0, 1.0] };
+    if t <= first.pos || stops.len() == 1 {
+        return first.color;
+    }
+    for w in stops.windows(2) {
+        if t <= w[1].pos {
+            let span = (w[1].pos - w[0].pos).max(1e-6);
+            let f = ((t - w[0].pos) / span).clamp(0.0, 1.0);
+            return [
+                w[0].color[0] + (w[1].color[0] - w[0].color[0]) * f,
+                w[0].color[1] + (w[1].color[1] - w[0].color[1]) * f,
+                w[0].color[2] + (w[1].color[2] - w[0].color[2]) * f,
+                w[0].color[3] + (w[1].color[3] - w[0].color[3]) * f,
+            ];
+        }
+    }
+    stops.last().map_or([0.0, 0.0, 0.0, 1.0], |s| s.color)
+}
+
+fn dynamic_choice_labels(app: &FilmcraftApp, e: &EffectInstance, opts: &[&str]) -> Option<Vec<String>> {
+    if opts.as_ptr() == filmcraft_project::effect::TRACK_CHOICES.as_ptr() {
+        return app.session.active_sequence().map(|seq| {
+            let mut v = vec!["None".to_string()];
+            for (ti, tr) in seq.video_tracks.iter().enumerate() {
+                if tr.name.is_empty() {
+                    v.push(format!("Video {}", ti + 1));
+                } else {
+                    v.push(format!("V{} ({})", ti + 1, tr.name));
+                }
+            }
+            v
+        });
+    }
+    if opts.as_ptr() == filmcraft_project::effect::effectcraft::MASK_CHOICES.as_ptr() {
+        let n_masks = e.masks.len().max(opts.len().saturating_sub(1));
+        let mut v = vec!["None".to_string()];
+        for (mi, m) in e.masks.iter().enumerate() {
+            v.push(if m.name.is_empty() { format!("Mask {}", mi + 1) } else { m.name.clone() });
+        }
+        for mi in e.masks.len()..n_masks {
+            v.push(format!("Mask {}", mi + 1));
+        }
+        return Some(v);
+    }
+    None
+}
+
+fn gradient_value_widget(vui: &mut egui::Ui, stops: &[filmcraft_project::GradientStop], id: egui::Id, t: &crate::theme::Tokens) -> Option<Value> {
+    fit_to_row(vui);
+    let w = (vui.available_width() - 48.0).clamp(48.0, 140.0);
+    let (rect, resp) = vui.allocate_exact_size(vec2(w, 16.0), Sense::click());
+    let mut next_stops = stops.to_vec();
+    if next_stops.is_empty() {
+        next_stops.push(filmcraft_project::GradientStop { pos: 0.0, color: [0.0, 0.0, 0.0, 1.0] });
+        next_stops.push(filmcraft_project::GradientStop { pos: 1.0, color: [1.0, 1.0, 1.0, 1.0] });
+    }
+    let mut sel_idx: usize = vui.data(|d| d.get_temp::<usize>(id).unwrap_or(0)).min(next_stops.len().saturating_sub(1));
+    let segs = 16usize;
+    for si in 0..segs {
+        let t0 = si as f32 / segs as f32;
+        let t1 = (si + 1) as f32 / segs as f32;
+        let c = sample_gradient_stops(&next_stops, (t0 + t1) * 0.5);
+        let sr = Rect::from_min_max(pos2(rect.min.x + t0 * rect.width(), rect.min.y), pos2(rect.min.x + t1 * rect.width(), rect.max.y));
+        vui.painter().rect_filled(
+            sr,
+            0.0,
+            Color32::from_rgba_unmultiplied((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8),
+        );
+    }
+    vui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
+    for (si, st) in next_stops.iter().enumerate() {
+        let sx = rect.min.x + st.pos.clamp(0.0, 1.0) * rect.width();
+        let col = if si == sel_idx { t.accent } else { Color32::WHITE };
+        vui.painter().line_segment([pos2(sx, rect.min.y), pos2(sx, rect.max.y)], Stroke::new(if si == sel_idx { 2.0 } else { 1.0 }, col));
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && rect.width() > 0.0
+    {
+        let u = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+        if let Some((best, _)) = next_stops.iter().enumerate().min_by(|a, b| (a.1.pos - u).abs().total_cmp(&(b.1.pos - u).abs())) {
+            sel_idx = best;
+            vui.data_mut(|d| d.insert_temp(id, sel_idx));
+        }
+    }
+    if let Some(cur) = next_stops.get_mut(sel_idx) {
+        let mut rgba = egui::Rgba::from_rgba_unmultiplied(cur.color[0], cur.color[1], cur.color[2], cur.color[3]);
+        if egui::color_picker::color_edit_button_rgba(vui, &mut rgba, egui::color_picker::Alpha::OnlyBlend).changed() {
+            cur.color = [rgba.r(), rgba.g(), rgba.b(), rgba.a()];
+            return Some(json!(next_stops.iter().map(|s| json!({"pos": s.pos, "color": s.color})).collect::<Vec<_>>()));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn param_value_widget(
     app: &mut FilmcraftApp,
@@ -1113,19 +1247,42 @@ fn param_value_widget(
             fit_to_row(vui);
             // (narrower when the effect list is narrow, so it stays left of the divider)
             let w = vui.available_width().min(130.0);
-            let combo = craft_ui::ComboBox::from_id_salt(id).selected_text(opts.get(sel).map_or("", |o| crate::i18n::t(o))).width(w).show_ui(vui, |ui| {
-                for (i, o) in opts.iter().enumerate() {
-                    if ui.selectable_value(&mut sel, i, crate::i18n::t(o)).changed() {
-                        set = Some(json!(i));
+            let dynamic = dynamic_choice_labels(app, e, opts);
+            let selected_label = dynamic.as_ref().and_then(|d| d.get(sel).map(String::as_str)).or_else(|| opts.get(sel).copied()).map_or("", crate::i18n::t);
+            let combo = crate::legacy_dropdown::Dropdown::from_id_salt(id).selected_text(selected_label).width(w).show_ui(vui, |ui| {
+                if let Some(d) = &dynamic {
+                    for (i, o) in d.iter().enumerate() {
+                        if ui.selectable_value(&mut sel, i, o.as_str()).changed() {
+                            set = Some(json!(i));
+                        }
+                    }
+                } else {
+                    for (i, o) in opts.iter().enumerate() {
+                        if ui.selectable_value(&mut sel, i, crate::i18n::t(o)).changed() {
+                            set = Some(json!(i));
+                        }
                     }
                 }
             });
             crate::widgets::accessible_name(combo.response, crate::i18n::t(pd.label));
         }
+        (ParamKind::Gradient, ParamValue::Gradient(stops)) => {
+            set = gradient_value_widget(vui, stops, id, &t);
+        }
         (ParamKind::Color, ParamValue::Color(c)) => {
-            let mut rgba = egui::Rgba::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-            if egui::color_picker::color_edit_button_rgba(vui, &mut rgba, egui::color_picker::Alpha::Opaque).changed() {
-                set = Some(json!([rgba.r(), rgba.g(), rgba.b(), rgba.a()]));
+            // A colour parameter holds sRGB-encoded components, not linear ones: `ultra_key`
+            // encodes each pixel with `effects::enc` (linear → sRGB) before comparing it with the
+            // key colour, which it uses as it is stored (`render/src/vfx/color.rs`). egui's `Rgba`
+            // is linear, so reading the parameter through it showed the wrong colour — Ultra Key's
+            // default `[0.0, 0.8, 0.2]` is `#00cc33`, but the picker opened on `#00e77c`. Reading
+            // and writing it as `Color32` keeps the swatch, the picker and the hex field agreed.
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mut srgb = egui::Color32::from_rgb(q(c[0]), q(c[1]), q(c[2]));
+            let sw = egui::color_picker::color_edit_button_srgba(vui, &mut srgb, egui::color_picker::Alpha::Opaque);
+            app.auto.add(&format!("effectControls.{}.{}.swatch", e.effect, pkey), sw.rect, pd.label);
+            if sw.changed() {
+                // `Alpha::Opaque` doesn't edit alpha, so the parameter keeps the one it had.
+                set = Some(json!([srgb.r() as f32 / 255.0, srgb.g() as f32 / 255.0, srgb.b() as f32 / 255.0, c[3]]));
             }
             // Eyedropper: arm it, then click a pixel in the Program monitor (Esc cancels)
             let target = crate::state::Eyedropper { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, kind: crate::state::EyedropperKind::ColorParam };
@@ -1134,6 +1291,27 @@ fn param_value_widget(
             app.auto.add(&format!("effectControls.{}.{}.eyedropper", e.effect, pkey), drop.rect, "Eyedropper");
             if drop.clicked() {
                 app.ui.eyedropper = if armed { None } else { Some(target) };
+            }
+            // `#rrggbb`, for the colour you already know: a green screen's published value, a
+            // brand colour, one read off another shot. While the field has focus it shows what is
+            // typed, even when that isn't a colour yet (one character into `#00ff00`); each valid
+            // colour is applied as it comes, and leaving shows the kept one again. Same handling
+            // as the hex field in Settings ▸ Appearance.
+            let hex_id = id.with("hex");
+            let mut text = vui.data(|m| m.get_temp::<String>(hex_id)).unwrap_or_else(|| filmcraft_color::to_hex([c[0], c[1], c[2], 1.0]));
+            let h = vui.add(egui::TextEdit::singleline(&mut text).desired_width(70.0).font(egui::TextStyle::Monospace));
+            app.auto.add(&format!("effectControls.{}.{}.hex", e.effect, pkey), h.rect, "Hex");
+            if h.has_focus() {
+                vui.data_mut(|m| m.insert_temp(hex_id, text.clone()));
+            } else {
+                vui.data_mut(|m| m.remove::<String>(hex_id));
+            }
+            if h.changed()
+                && let Some(v) = filmcraft_color::parse_hex(&text)
+            {
+                // The swatch is `Alpha::Opaque`, so a typed colour leaves this parameter's alpha
+                // alone, whether six digits were typed or eight.
+                set = Some(json!([v[0], v[1], v[2], c[3]]));
             }
         }
         (ParamKind::Path, _) => {
@@ -1151,7 +1329,7 @@ fn param_value_widget(
             let w = 150.0_f32.min(vui.available_width()).max(40.0);
             let prefix = format!("effectControls.text.{}.{}.option", idx, pd.id);
             let combo = if pd.id == "font" {
-                craft_ui::ComboBox::from_id_salt(salt).selected_text(current).width(w).height(400.0).show_ui(vui, |ui| {
+                crate::legacy_dropdown::Dropdown::from_id_salt(salt).selected_text(current).width(w).height(400.0).show_ui(vui, |ui| {
                     for (f, _) in &fams {
                         let r = ui.selectable_label(f == current, f);
                         app.auto.add(&format!("{prefix}.{f}"), r.rect, f);
@@ -1172,7 +1350,7 @@ fn param_value_widget(
                         styles.push(extra);
                     }
                 }
-                craft_ui::ComboBox::from_id_salt(salt).selected_text(current).width(w).show_ui(vui, |ui| {
+                crate::legacy_dropdown::Dropdown::from_id_salt(salt).selected_text(current).width(w).show_ui(vui, |ui| {
                     for st in styles {
                         let r = ui.selectable_label(st == current, st);
                         app.auto.add(&format!("{prefix}.{st}"), r.rect, st);
@@ -1355,9 +1533,13 @@ pub fn lumetri_panel(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             actions.push(json!({"clip": clip.0, "effect": idx, "param": pd.id, "value": pd.default.as_f64().unwrap_or(0.0)}));
                         }
                     } else if let ParamValue::Color(c) = v {
-                        let mut rgba = egui::Rgba::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                        if egui::color_picker::color_edit_button_rgba(ui, &mut rgba, egui::color_picker::Alpha::Opaque).changed() {
-                            actions.push(json!({"clip": clip.0, "effect": idx, "param": pd.id, "value": [rgba.r(), rgba.g(), rgba.b(), 1.0]}));
+                        // sRGB-encoded, as in `param_row`: Lumetri's tints are the same kind of
+                        // colour parameter, so they must not be read through egui's linear `Rgba`.
+                        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let mut srgb = egui::Color32::from_rgb(q(c[0]), q(c[1]), q(c[2]));
+                        if egui::color_picker::color_edit_button_srgba(ui, &mut srgb, egui::color_picker::Alpha::Opaque).changed() {
+                            let v = [srgb.r() as f32 / 255.0, srgb.g() as f32 / 255.0, srgb.b() as f32 / 255.0, 1.0];
+                            actions.push(json!({"clip": clip.0, "effect": idx, "param": pd.id, "value": v}));
                         }
                     }
                 });
@@ -1587,6 +1769,15 @@ fn inspector_added_effect_card(
     // Reset button
     let rs_r = Rect::from_center_size(pos2(hr.max.x - 34.0, hr.center().y), vec2(14.0, 14.0));
     let rs_resp = bui.interact(rs_r, egui::Id::unique(("props-fx-rs", clip.0, idx)), Sense::click()).on_hover_text(tl!("Reset effect"));
+    if e.effect == "auto_reframe" {
+        let bk_r = Rect::from_min_max(pos2(hr.max.x - 138.0, hr.min.y + 3.0), pos2(hr.max.x - 48.0, hr.max.y - 3.0));
+        if bui.put(bk_r, egui::Button::new(egui::RichText::new(tl!("Bake Keyframes")).size(10.5))).clicked() {
+            actions.push(("effects.bakeAutoReframe".into(), json!({"clip": clip.0})));
+        }
+    }
+    if e.effect == "warp_stabilizer" {
+        draw_stabilizer_job_ui(app, bui, hr, clip, e);
+    }
     icons::paint(bui.painter(), rs_r, Icon::Reset, if rs_resp.hovered() { t.text } else { t.text_dim });
     if rs_resp.clicked() {
         actions.push(("effects.reset".into(), json!({"clip": clip.0, "index": idx})));
@@ -2302,7 +2493,8 @@ fn graph_components(v: &ParamValue) -> Vec<f64> {
 
 /// Value and velocity graphs of an animated scalar or point parameter, drawn across the keyframe
 /// lane. A point draws an X and a Y curve, and its velocity graph is the speed along its path.
-/// Keyframes drag vertically (value); Bezier influence handles drag horizontally.
+/// Keyframes drag vertically (value); Bezier influence handles drag horizontally. A double-click
+/// on the value graph adds a keyframe at the pointer. The velocity graph stays hover-only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn graph_rows(
     app: &mut FilmcraftApp,
@@ -2318,6 +2510,12 @@ pub(crate) fn graph_rows(
     actions: &mut Vec<(String, Value)>,
 ) {
     let t = app.tokens;
+    let with_mask = |mut v: Value| -> Value {
+        if let Some(k) = mask {
+            v["mask"] = json!(k);
+        }
+        v
+    };
     let (vr, _) = ui.allocate_exact_size(vec2(body.width(), 110.0), Sense::hover());
     let (velr, _) = ui.allocate_exact_size(vec2(body.width(), 64.0), Sense::hover());
     row_line(ui, velr, lane, &t);
@@ -2356,6 +2554,60 @@ pub(crate) fn graph_rows(
     ui.data_mut(|d| d.insert_temp(range_id, (lo, hi, frame)));
     let area = Rect::from_min_max(pos2(lane.min.x, vr.min.y + 4.0), pos2(lane.max.x, vr.max.y - 4.0));
     let y_of = |v: f64| area.max.y - ((v - lo) / (hi - lo)) as f32 * area.height();
+    let v_of = |y: f32| lo + ((area.max.y - y) / area.height()) as f64 * (hi - lo);
+    // The plot used to be hover-only, so a double-click never reached the lane (#1277).
+    let plot = ui.interact(area, egui::Id::unique(("kfg-plot", clip.0, idx, mask, pd.id)), Sense::click());
+    if plot.double_clicked()
+        && let Some(pos) = plot.interact_pointer_pos()
+    {
+        let f = ((pos.x - lane.min.x) / lane.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        // On a frame, so the keyframe navigator (which moves the playhead, kept on frames) can
+        // reach the new keyframe; and inside the clip.
+        let rate = app.session.active_sequence().map(|q| q.settings.frame_rate).unwrap_or_default();
+        let mut timeline = rate.snap_nearest(Tick(it.start.0.saturating_add((f * dur) as i64)));
+        if timeline >= it.end() {
+            timeline = rate.snap((it.end() - Tick(1)).max(it.start));
+        }
+        // Sampled where the command stores the keyframe (a reversed clip runs backwards from its
+        // out point, which `to_media` doesn't model).
+        let sampled = graph_components(&param.value_at(it.effect_time_at(timeline)));
+        let value = if sampled.len() <= 1 {
+            Some(json!(v_of(pos.y)))
+        } else if sampled.iter().all(|v| v.is_finite()) {
+            // A point is one keyframe. The curve nearer the pointer takes the pointer's value;
+            // the other coordinate keeps the value sampled at that time.
+            let mut moved = sampled;
+            let nearest = moved
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (y_of(**a) - pos.y).abs().partial_cmp(&(y_of(**b) - pos.y).abs()).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i);
+            if let Some(ci) = nearest
+                && let Some(slot) = moved.get_mut(ci)
+            {
+                *slot = v_of(pos.y);
+            }
+            Some(json!(moved))
+        } else {
+            // An automatic (NaN) coordinate has no JSON form: the keyframe takes the sampled point.
+            None
+        };
+        let body = json!({"clip": clip.0, "effect": idx, "param": pd.id, "time": timeline.0});
+        match value {
+            // Insert or update: a double-click on the plot never removes a keyframe (the diamond's
+            // click does), and the value goes through `setParam`'s hard-range check.
+            Some(v) => {
+                let mut body = body;
+                body["value"] = v;
+                body["keyframe"] = json!(true);
+                actions.push(("effects.setParam".into(), with_mask(body)));
+            }
+            None if !param.keyframes.iter().any(|k| k.time == it.effect_time_at(timeline)) => {
+                actions.push(("effects.addKeyframe".into(), with_mask(body)));
+            }
+            None => {}
+        }
+    }
     let p = ui.painter();
     p.rect_filled(area, 0.0, t.keyframe_plot_bg);
     for g in 1..4 {
@@ -2481,11 +2733,12 @@ fn draw_graph_keyframes(
                 p.line_segment([c, hp], Stroke::new(1.0, t.plot_handle_dim));
                 p.circle_filled(hp, 3.5, t.keyframe_handle);
                 let hr = ui.interact(Rect::from_center_size(hp, vec2(10.0, 10.0)), hid.with("h"), Sense::drag());
-                if hr.dragged_by(egui::PointerButton::Primary) {
+                let cancelled = graph_drag_cancelled(ui, &hr);
+                if hr.dragged_by(egui::PointerButton::Primary) && !cancelled {
                     let nx = graph_drag_offset(ui, &hr, vec2(hdx, 0.0)).x;
                     ui.data_mut(|d| d.insert_temp(hid, nx));
                 }
-                if hr.drag_stopped() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if cancelled {
                     ui.data_mut(|d| d.remove::<f32>(hid));
                 } else if hr.drag_stopped_by(egui::PointerButton::Primary) {
                     ui.data_mut(|d| d.remove::<f32>(hid));
@@ -2498,13 +2751,14 @@ fn draw_graph_keyframes(
                 }
             }
             p.circle_filled(c, 4.5, if resp.dragged_by(egui::PointerButton::Primary) { t.hot_text } else { t.plot_handle });
-            if resp.dragged_by(egui::PointerButton::Primary) {
+            let cancelled = graph_drag_cancelled(ui, &resp);
+            if resp.dragged_by(egui::PointerButton::Primary) && !cancelled {
                 let ny = graph_drag_offset(ui, &resp, vec2(0.0, dy)).y;
                 ui.data_mut(|d| d.insert_temp(id, ny));
                 p.text(c + vec2(8.0, -10.0), Align2::LEFT_BOTTOM, format!("{:.dec$}", v_of(c.y)), Tokens::ui(10.5), t.hot_text);
             }
             // egui ends a drag on Escape: that stop abandons it (#580)
-            if resp.drag_stopped() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if cancelled {
                 ui.data_mut(|d| d.remove::<f32>(id));
             } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
                 ui.data_mut(|d| d.remove::<f32>(id));
@@ -2538,6 +2792,170 @@ fn param_text(project: &filmcraft_project::Project, id: &str, value: &ParamValue
         ParamValue::Curve(pts) => tlf!("Custom ({n} points)", n = pts.len()),
         other => format!("{other:?}"),
     }
+}
+
+struct StabilizerJobState {
+    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn stabilizer_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, StabilizerJobState>> {
+    static JOBS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, StabilizerJobState>>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn draw_stabilizer_job_ui(app: &mut FilmcraftApp, bui: &mut egui::Ui, hr: Rect, clip: ClipId, e: &EffectInstance) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let job_r = Rect::from_min_max(pos2(hr.max.x - 148.0, hr.min.y + 3.0), pos2(hr.max.x - 48.0, hr.max.y - 3.0));
+    let state = stabilizer_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&clip.0)
+        .map(|s| (s.running.load(Ordering::Relaxed), s.progress.load(Ordering::Relaxed) as f32 / 1000.0, s.cancel.clone()));
+    if let Some((true, prog, cancel)) = state {
+        bui.ctx().request_repaint();
+        let label = format!("Cancel {:.0}%", prog * 100.0);
+        if bui.put(job_r, egui::Button::new(egui::RichText::new(label).size(10.5))).clicked() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
+    if bui.put(job_r, egui::Button::new(egui::RichText::new(tl!("Analyze")).size(10.5))).clicked()
+        && let Some(seq) = app.session.active_sequence()
+        && let Some((_, item)) = seq.find_item(clip)
+    {
+        let mode = match e.params.get("method").and_then(|p| p.value.as_f64()).unwrap_or(1.0) as u32 {
+            0 => filmcraft_render::vfx::StabilizeMode::Position,
+            2 => filmcraft_render::vfx::StabilizeMode::Perspective,
+            3 => filmcraft_render::vfx::StabilizeMode::SubspaceWarp,
+            _ => filmcraft_render::vfx::StabilizeMode::PositionScaleRotation,
+        };
+        let detailed = e.params.get("detailed").and_then(|p| p.value.as_bool()).unwrap_or(false);
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        stabilizer_jobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(clip.0, StabilizerJobState { progress: progress.clone(), cancel: cancel.clone(), running: running.clone() });
+        let project = app.session.project.clone();
+        let seq = seq.clone();
+        let item = item.clone();
+        let pool = app.frames.pool.clone();
+        let services = app.frames.services.clone();
+        std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let provider = pool.provider(project.clone(), services);
+                let _ = filmcraft_render::vfx::analyze_clip_stabilizer(
+                    &project,
+                    &seq,
+                    &item,
+                    &provider,
+                    mode,
+                    detailed,
+                    |p| {
+                        progress.store((p.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+                    },
+                    || cancel.load(Ordering::Relaxed),
+                );
+            }));
+            running.store(false, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Video track effects inspector (#623): shown when no clip or transition is selected.
+fn track_effects_panel(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) -> bool {
+    let project = app.session.project.clone();
+    let Some(seq) = app.session.state.active_sequence.and_then(|id| project.sequence(id)) else {
+        return false;
+    };
+    if seq.video_tracks.is_empty() {
+        return false;
+    }
+    let t = app.tokens;
+    let selected_id =
+        app.ui.effect_controls_track.and_then(|id| seq.video_tracks.iter().find(|tr| tr.id.0 == id).map(|tr| tr.id)).unwrap_or(seq.video_tracks[0].id);
+    app.ui.effect_controls_track = Some(selected_id.0);
+    let Some((track_idx, tr)) = seq.video_tracks.iter().enumerate().find(|(_, tr)| tr.id == selected_id) else {
+        return false;
+    };
+    let track_label = format!("V{}", track_idx + 1);
+    let mut actions: Vec<(String, Value)> = Vec::new();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 6.0))).id_salt(("track-fx", selected_id.0)));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.horizontal(|ui| {
+        ui.label(egui::RichText::new(tl!("Track Effects")).strong().color(t.text));
+        crate::legacy_dropdown::Dropdown::from_id_salt("ec-track-select").selected_text(&track_label).width(72.0).show_ui(ui, |ui| {
+            for (i, vtr) in seq.video_tracks.iter().enumerate() {
+                let lbl = format!("V{}", i + 1);
+                if ui.selectable_label(vtr.id == selected_id, &lbl).clicked() {
+                    app.ui.effect_controls_track = Some(vtr.id.0);
+                }
+            }
+        });
+        crate::legacy_dropdown::Dropdown::from_id_salt("ec-track-add").selected_text(tl!("+ Add Effect")).width(140.0).show_ui(ui, |ui| {
+            for (id, name) in [
+                ("gaussian_blur", "Gaussian Blur"),
+                ("lumetri", "Color Grading"),
+                ("ec.color.tint", "Tint"),
+                ("ec.blur.sharpen", "Sharpen"),
+                ("mosaic", "Mosaic"),
+            ] {
+                if ui.selectable_label(false, name).clicked() {
+                    actions.push(("track.applyEffect".into(), json!({"track": selected_id.0, "effect": id})));
+                }
+            }
+        });
+    });
+    child.add_space(4.0);
+    egui::ScrollArea::vertical().id_salt(("track-fx-scroll", selected_id.0)).auto_shrink([false, false]).show(&mut child, |ui| {
+        if tr.effects.is_empty() {
+            ui.label(egui::RichText::new(tl!("(no track effects)")).color(t.text_dim));
+            return;
+        }
+        for (idx, fx) in tr.effects.iter().enumerate() {
+            let Some(def) = fx.def() else { continue };
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    let mut en = fx.enabled;
+                    if ui.checkbox(&mut en, "").changed() {
+                        actions.push(("track.setEffectEnabled".into(), json!({"track": selected_id.0, "index": idx, "enabled": en})));
+                    }
+                    ui.label(egui::RichText::new(crate::i18n::t(def.name)).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("×").clicked() {
+                            actions.push(("track.removeEffect".into(), json!({"track": selected_id.0, "index": idx})));
+                        }
+                    });
+                });
+                for pd in &def.params {
+                    if let Some(prm) = fx.params.get(pd.id)
+                        && let ParamKind::Float { min, max, .. } = pd.kind
+                        && let Some(mut v) = prm.value.as_f64()
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(crate::i18n::t(pd.label)).color(t.text_dim));
+                            let sr = ui.add(egui::Slider::new(&mut v, min..=max));
+                            if sr.changed() {
+                                actions
+                                    .push(("track.setParam".into(), json!({"track": selected_id.0, "index": idx, "param": pd.id, "value": v, "merge": true})));
+                            }
+                        });
+                    }
+                }
+            });
+            ui.add_space(3.0);
+        }
+    });
+    for (cmd, params) in actions {
+        if let Err(e) = app.session.execute(&cmd, params) {
+            app.ui.status = e.to_string();
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -3382,5 +3800,20 @@ mod vfx_workspace_tests {
         assert!(s.execute("effects.reorder", json!({"clip": clip.0, "from": 0, "to": idx_a})).is_err());
         assert!(s.execute("effects.reorder", json!({"clip": clip.0, "from": idx_a, "to": 9999})).is_err());
         assert!(s.execute("effects.duplicate", json!({"clip": clip.0, "index": 0})).is_err());
+    }
+
+    #[test]
+    fn track_effect_commands_work_and_render_in_panel() {
+        let mut s = filmcraft_engine::Session::default();
+        s.execute("file.openDemoProject", json!({})).unwrap();
+        let added = s.execute("track.applyEffect", json!({"track": "V1", "effect": "gaussian_blur"})).unwrap();
+        let idx = added["index"].as_u64().unwrap();
+        s.execute("track.setParam", json!({"track": "V1", "index": idx, "param": "blurriness", "value": 12.0})).unwrap();
+        s.execute("track.setEffectEnabled", json!({"track": "V1", "index": idx, "enabled": false})).unwrap();
+        let q = s.active_sequence().unwrap();
+        assert_eq!(q.video_tracks[0].effects.len(), 1);
+        assert!(!q.video_tracks[0].effects[0].enabled);
+        s.execute("track.removeEffect", json!({"track": "V1", "index": idx})).unwrap();
+        assert!(s.active_sequence().unwrap().video_tracks[0].effects.is_empty());
     }
 }

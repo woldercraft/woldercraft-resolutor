@@ -58,6 +58,7 @@ pub fn monitor_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, fra
     let painter = ui.painter().with_clip_rect(pic.expand(8.0));
     let stroke = Stroke::new(1.5, t.accent);
     let mut keys: Vec<(Rect, String)> = Vec::new();
+    let mut handle_edits: Vec<(u64, i64, &'static str, [f64; 2])> = Vec::new();
     for clip in &app.session.state.selection {
         let Some((_, it)) = seq.find_item(*clip) else { continue };
         if ph < it.start || ph >= it.end() {
@@ -65,41 +66,95 @@ pub fn monitor_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, fra
         }
         let Some(motion) = it.effect("motion").filter(|m| m.enabled) else { continue };
         let Some(param) = motion.param("position").filter(|p| p.keyframes.len() >= 2) else { continue };
-        let points: Vec<(Pos2, i64, Interpolation)> = param
+        struct Pt {
+            scr: Pos2,
+            pos: [f64; 2],
+            time: i64,
+            interp: Interpolation,
+            s_in: Option<[f64; 2]>,
+            s_out: Option<[f64; 2]>,
+        }
+        let points: Vec<Pt> = param
             .keyframes
             .iter()
             .take(MAX_KEYFRAMES)
             .filter_map(|k| {
                 let v = k.value.as_vec2()?;
-                Some((to_screen(pic, frame, v.x, v.y)?, k.time.0, k.interp))
+                Some(Pt { scr: to_screen(pic, frame, v.x, v.y)?, pos: [v.x, v.y], time: k.time.0, interp: k.interp, s_in: k.spatial_in, s_out: k.spatial_out })
             })
             .collect();
         for pair in points.windows(2) {
-            let (Some((a, _, interp)), Some((b, _, _))) = (pair.first(), pair.get(1)) else { continue };
-            if *interp == Interpolation::Hold {
+            let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else { continue };
+            if a.interp == Interpolation::Hold {
                 // nothing travels on a Hold leg: the value jumps at the next keyframe
-                painter.extend(leg_shapes(*a, *b, t.accent.gamma_multiply(0.35), 0.8));
+                painter.extend(leg_shapes(a.scr, b.scr, t.accent.gamma_multiply(0.35), 0.8));
                 continue;
             }
-            painter.extend(leg_shapes(*a, *b, t.accent, 1.2));
-            let Some(n) = travel_dir(*a, *b, it.reverse) else { continue };
-            // direction arrow at the middle of the leg
-            let m = a.lerp(*b, 0.5);
-            let side = vec2(-n.y, n.x) * 4.0;
-            painter.line_segment([m - n * 6.0 + side, m + n * 3.0], stroke);
-            painter.line_segment([m - n * 6.0 - side, m + n * 3.0], stroke);
+            if a.s_out.is_some() || b.s_in.is_some() {
+                let h1 = a.s_out.map_or(a.pos, |d| [a.pos[0] + d[0], a.pos[1] + d[1]]);
+                let h2 = b.s_in.map_or(b.pos, |d| [b.pos[0] + d[0], b.pos[1] + d[1]]);
+                let mut segs: Vec<Pos2> = Vec::with_capacity(17);
+                for step in 0..=16 {
+                    let pt = filmcraft_project::cubic_bezier_2d(a.pos, h1, h2, b.pos, f64::from(step) / 16.0);
+                    if let Some(sp) = to_screen(pic, frame, pt[0], pt[1]) {
+                        segs.push(sp);
+                    }
+                }
+                for w in segs.windows(2) {
+                    painter.extend(leg_shapes(w[0], w[1], t.accent, 1.2));
+                }
+                let mid = filmcraft_project::cubic_bezier_2d(a.pos, h1, h2, b.pos, 0.5);
+                let prev = filmcraft_project::cubic_bezier_2d(a.pos, h1, h2, b.pos, 0.45);
+                if let (Some(ms), Some(ps)) = (to_screen(pic, frame, mid[0], mid[1]), to_screen(pic, frame, prev[0], prev[1]))
+                    && let Some(n) = travel_dir(ps, ms, it.reverse)
+                {
+                    let side = vec2(-n.y, n.x) * 4.0;
+                    painter.line_segment([ms - n * 6.0 + side, ms + n * 3.0], stroke);
+                    painter.line_segment([ms - n * 6.0 - side, ms + n * 3.0], stroke);
+                }
+            } else {
+                painter.extend(leg_shapes(a.scr, b.scr, t.accent, 1.2));
+                let Some(n) = travel_dir(a.scr, b.scr, it.reverse) else { continue };
+                // direction arrow at the middle of the leg
+                let m = a.scr.lerp(b.scr, 0.5);
+                let side = vec2(-n.y, n.x) * 4.0;
+                painter.line_segment([m - n * 6.0 + side, m + n * 3.0], stroke);
+                painter.line_segment([m - n * 6.0 - side, m + n * 3.0], stroke);
+            }
         }
-        for (p, time, _) in &points {
-            let r = Rect::from_center_size(*p, vec2(6.0, 6.0));
+        let handle_stroke = Stroke::new(1.0, t.accent.gamma_multiply(0.75));
+        for pt in &points {
+            let r = Rect::from_center_size(pt.scr, vec2(6.0, 6.0));
             painter.rect_filled(r, 0.0, Color32::WHITE);
             painter.rect_stroke(r, 0.0, stroke, StrokeKind::Middle);
-            keys.push((r, format!("program.motionPath.{}.keyframe.{time}", clip.0)));
+            keys.push((r, format!("program.motionPath.{}.keyframe.{}", clip.0, pt.time)));
+            for (field, off) in [("spatialIn", pt.s_in), ("spatialOut", pt.s_out)] {
+                let Some(d) = off else { continue };
+                let Some(hp) = to_screen(pic, frame, pt.pos[0] + d[0], pt.pos[1] + d[1]) else { continue };
+                painter.line_segment([pt.scr, hp], handle_stroke);
+                painter.circle_filled(hp, 3.0, t.accent);
+                let hr = Rect::from_center_size(hp, vec2(10.0, 10.0));
+                let hresp = ui.interact(hr, egui::Id::unique(("mp-handle", clip.0, pt.time, field)), egui::Sense::drag());
+                if hresp.dragged() && pic.width() >= 1.0 && pic.height() >= 1.0 {
+                    let delta = hresp.drag_delta();
+                    let sx = f64::from(frame.0) / f64::from(pic.width());
+                    let sy = f64::from(frame.1) / f64::from(pic.height());
+                    handle_edits.push((clip.0, pt.time, field, [d[0] + f64::from(delta.x) * sx, d[1] + f64::from(delta.y) * sy]));
+                }
+                keys.push((hr, format!("program.motionPath.{}.keyframe.{}.{field}", clip.0, pt.time)));
+            }
         }
         let now = motion.vec2_at("position", it.effect_time_at(ph));
         if let Some(p) = to_screen(pic, frame, now.x, now.y) {
             painter.circle_filled(p, 3.5, t.accent);
             painter.circle_stroke(p, 3.5, Stroke::new(1.0, Color32::WHITE));
         }
+    }
+    for (clip_id, time, field, val) in handle_edits {
+        let _ = app.session.execute(
+            "clip.keyframe",
+            serde_json::json!({"clip": clip_id, "effect": "motion", "param": "position", "action": "set", "mediaTime": time, field: val}),
+        );
     }
     for (r, id) in keys {
         app.auto.add(&id, r, "motion path keyframe");

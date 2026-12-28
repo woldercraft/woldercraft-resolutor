@@ -214,6 +214,8 @@ pub fn segmented_export(project: &Arc<Project>, seq: ItemId, settings: &ExportSe
         bytes: total_bytes,
         render_fps: total_frames as f64 / secs.max(1e-6),
         extra_files: Vec::new(),
+        encoder: None,
+        warnings: Vec::new(),
     })
 }
 
