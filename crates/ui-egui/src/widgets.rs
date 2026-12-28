@@ -468,6 +468,23 @@ pub fn icon_toggle(ui: &mut Ui, rect: Rect, icon: Icon, on: bool, t: &Tokens, id
     resp
 }
 
+/// Like [`icon_toggle`], but clips painting and hit-testing to `clip` without squishing the icon.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_toggle_clipped(ui: &mut Ui, rect: Rect, clip: Rect, icon: Icon, on: bool, t: &Tokens, id: egui::Id, on_color: Option<Color32>) -> Response {
+    let visible = rect.intersect(clip);
+    let resp = ui.interact(if visible.is_positive() { visible } else { Rect::NOTHING }, id, Sense::click());
+    if !visible.is_positive() {
+        return resp;
+    }
+    let p = ui.painter().with_clip_rect(visible.intersect(ui.clip_rect()));
+    if resp.hovered() {
+        p.rect_filled(rect, 2.0, t.hover);
+    }
+    let col = if on { on_color.unwrap_or(t.icon) } else { t.text_faint };
+    icons::paint(&p, rect.shrink(rect.width() * 0.16), icon, col);
+    resp
+}
+
 /// Search field with a magnifier icon.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, t: &Tokens) -> Response {
     let h = 22.0;

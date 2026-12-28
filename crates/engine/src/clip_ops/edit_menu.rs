@@ -220,6 +220,7 @@ fn wants_effect(sel: &AttrSel, e: &filmcraft_project::EffectInstance) -> bool {
 pub(super) fn paste_attributes(s: &mut Session, p: &Value) -> Result<Value> {
     let sel = attr_sel(p);
     let scale = bool_p(p, "scaleTimes").unwrap_or(true);
+    let replace_effects = bool_p(p, "replaceEffects").unwrap_or(false);
     let src_v = s.state.clipboard.iter().find(|c| c.0 == TrackKind::Video).map(|c| c.2.clone());
     let src_a = s.state.clipboard.iter().find(|c| c.0 == TrackKind::Audio).map(|c| c.2.clone());
     let targets = with_links(s, &clips_p(s, p));
@@ -240,8 +241,12 @@ pub(super) fn paste_attributes(s: &mut Session, p: &Value) -> Result<Value> {
                     None => dst.effects.push(e),
                 }
             }
-            for e in src.effects.iter().filter(|e| is_attribute_effect(e) && wants_effect(&sel, e)) {
-                let mut e = e.clone();
+            let pasted: Vec<filmcraft_project::EffectInstance> =
+                src.effects.iter().filter(|e| is_attribute_effect(e) && wants_effect(&sel, e)).cloned().collect();
+            if replace_effects && !pasted.is_empty() {
+                dst.effects.retain(|x| !(is_attribute_effect(x) && pasted.iter().any(|pe| pe.effect == x.effect)));
+            }
+            for mut e in pasted {
                 retime_effect(&mut e, src, &before, scale);
                 dst.effects.push(e);
             }

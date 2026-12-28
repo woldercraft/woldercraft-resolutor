@@ -214,6 +214,7 @@ fn defaults(app: &FilmcraftApp, id: &str) -> (Value, Value) {
                 "effects": names.iter().map(|n| n.0.clone()).collect::<Vec<_>>()});
             if id == "edit.pasteAttributes" {
                 p["scaleTimes"] = json!(true);
+                p["replaceEffects"] = json!(true);
             }
             (p, json!({"video": has_v, "audio": has_a, "effects": names}))
         }
@@ -492,6 +493,15 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 }
                 if d.command == "edit.pasteAttributes" {
                     ui.separator();
+                    let mut replace = p["replaceEffects"].as_bool().unwrap_or(true);
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Effects Mode:"));
+                        let r_rep = ui.radio_value(&mut replace, true, tl!("Replace"));
+                        push(&mut elems, format!("{pre}.replaceEffects.replace"), &r_rep, tl!("Replace"));
+                        let r_add = ui.radio_value(&mut replace, false, tl!("Append"));
+                        push(&mut elems, format!("{pre}.replaceEffects.append"), &r_add, tl!("Append"));
+                    });
+                    p["replaceEffects"] = json!(replace);
                     check(ui, &mut elems, pre, p, "scaleTimes", tl!("Scale Attribute Times"), true);
                 }
             }
@@ -1113,11 +1123,7 @@ fn show_match_sample_list(
                     "item" => "[Bin]",
                     _ => "[File]",
                 };
-                let label = entry
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .or_else(|| entry.get("path").and_then(Value::as_str))
-                    .unwrap_or("Sample");
+                let label = entry.get("label").and_then(Value::as_str).or_else(|| entry.get("path").and_then(Value::as_str)).unwrap_or("Sample");
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(badge).color(app.tokens.text_faint).monospace());
                     ui.label(label);
@@ -1259,11 +1265,7 @@ fn show_match_sample_grid(ui: &mut egui::Ui, app: &mut FilmcraftApp, d: &mut Cli
 }
 
 fn open_match_sample_picker(app: &mut FilmcraftApp) {
-    let exts: Vec<&str> = filmcraft_media::AUDIO_EXTENSIONS
-        .iter()
-        .chain(filmcraft_media::VIDEO_EXTENSIONS)
-        .copied()
-        .collect();
+    let exts: Vec<&str> = filmcraft_media::AUDIO_EXTENSIONS.iter().chain(filmcraft_media::VIDEO_EXTENSIONS).copied().collect();
     app.pick_ui(crate::native_dialogs::FileDialog::open_files(&exts), |app, paths| {
         if paths.is_empty() {
             return;

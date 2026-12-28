@@ -200,6 +200,29 @@ fn paste_attributes_with_scaled_keyframes_and_remove_attributes() {
 }
 
 #[test]
+fn paste_attributes_replace_vs_append_effects() {
+    let mut s = demo();
+    let (a, b) = (v1(&s)[0].clone(), v1(&s)[2].clone());
+    s.execute("effects.apply", json!({"clips": [a.id.0], "effect": "gaussian_blur"})).unwrap();
+    s.execute("effects.apply", json!({"clips": [b.id.0], "effect": "gaussian_blur"})).unwrap();
+    s.execute("effects.apply", json!({"clips": [b.id.0], "effect": "tint"})).unwrap();
+    select(&mut s, &[a.id.0]);
+    s.execute("edit.copy", json!({})).unwrap();
+    select(&mut s, &[b.id.0]);
+    // Replace: removes existing matching effect instead of duplicating, leaves unrelated effects alone.
+    s.execute("edit.pasteAttributes", json!({"replaceEffects": true})).unwrap();
+    let got = clip(&s, b.id.0);
+    assert_eq!(got.effects.iter().filter(|e| e.effect == "gaussian_blur").count(), 1);
+    assert_eq!(got.effects.iter().filter(|e| e.effect == "tint").count(), 1);
+    // Append (and default): adds another copy.
+    s.execute("edit.pasteAttributes", json!({"replaceEffects": false})).unwrap();
+    assert_eq!(clip(&s, b.id.0).effects.iter().filter(|e| e.effect == "gaussian_blur").count(), 2);
+    // Replacing again collapses duplicates back to the single pasted effect.
+    s.execute("edit.pasteAttributes", json!({"replaceEffects": true})).unwrap();
+    assert_eq!(clip(&s, b.id.0).effects.iter().filter(|e| e.effect == "gaussian_blur").count(), 1);
+}
+
+#[test]
 fn remove_unused_and_consolidate_duplicates() {
     let mut s = demo();
     let n = s.project.items.len();
