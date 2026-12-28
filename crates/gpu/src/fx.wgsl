@@ -13,6 +13,7 @@ struct U {
     p4: vec4<f32>,
     p5: vec4<f32>,
     p6: vec4<f32>,
+    p7: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -107,9 +108,292 @@ const OP_DAG_MERGE: u32 = 83u;
 const OP_EC_GLOW_EXTRACT: u32 = 84u;
 const OP_EC_GLOW_COMBINE: u32 = 85u;
 const OP_EC_TURBULENT_DISPLACE: u32 = 86u;
+const OP_MOTION_RESAMPLE: u32 = 87u;
+const OP_RGB_SPLIT: u32 = 88u;
+const OP_LENS_FLARE: u32 = 89u;
+const OP_MAGNIFY: u32 = 90u;
+const OP_ROUNDED_CROP: u32 = 91u;
+const OP_CLONE: u32 = 92u;
+const OP_LEVELS_FULL: u32 = 93u;
+const OP_FASTBOX_MIX: u32 = 94u;
+const OP_SPACER_FINISH: u32 = 95u;
+const OP_STROBE: u32 = 96u;
+const OP_LOGO_CUTOUT: u32 = 97u;
+const OP_RAMP: u32 = 98u;
+const OP_FOUR_COLOR_GRADIENT: u32 = 99u;
+const OP_GRADIENT: u32 = 100u;
+const OP_TURBULENT_DISPLACE: u32 = 101u;
+const OP_ACCUM_WEIGHTED: u32 = 102u;
+const OP_CHANNEL_COPY: u32 = 103u;
+const OP_FOCUS_MIX: u32 = 104u;
+const OP_FOCUS_SHOW: u32 = 105u;
+const OP_MEDIAN: u32 = 106u;
+const OP_LONG_SHADOW_INIT: u32 = 107u;
+const OP_LONG_SHADOW_STEP: u32 = 108u;
+const OP_LONG_SHADOW_MASK: u32 = 109u;
+const OP_LONG_SHADOW_FINISH: u32 = 110u;
+const OP_LIGHT_LEAKS: u32 = 111u;
+const OP_LIGHTING_EFFECTS: u32 = 112u;
+const OP_VFX_HIGHLIGHTS: u32 = 113u;
+const OP_LIGHT_COMPOSITE: u32 = 114u;
+const OP_SOBEL_EDGE: u32 = 115u;
+const OP_EDGE_CLAMP: u32 = 116u;
+const OP_EDGE_GLOW_FINISH: u32 = 117u;
+const OP_ALPHA_EXTRACT: u32 = 118u;
+const OP_ALPHA_GLOW_FINISH: u32 = 119u;
+const OP_STREAK_STEP: u32 = 120u;
+const OP_VOLUMETRIC_RAYS: u32 = 121u;
+const OP_TRACK_MATTE: u32 = 122u;
+const OP_EC_BRIGHTNESS_CONTRAST: u32 = 123u;
+const OP_EC_TRITONE: u32 = 124u;
+const OP_EC_BLACKWHITE: u32 = 125u;
+const OP_EC_VIBRANCE: u32 = 126u;
+const OP_EC_EXPOSURE: u32 = 127u;
+const OP_EC_HUESAT: u32 = 128u;
+const OP_EC_CURVES: u32 = 129u;
+const OP_EC_UNMULT: u32 = 130u;
+const OP_EC_SPILL: u32 = 131u;
+const OP_EC_ADV_SPILL_EXCESS: u32 = 132u;
+const OP_EC_ADV_SPILL: u32 = 133u;
+const OP_EC_CHOKER_MORPH: u32 = 134u;
+const OP_EC_CHOKER_APPLY: u32 = 135u;
+const OP_EC_FILL: u32 = 136u;
+const OP_EC_CC_VIGNETTE: u32 = 137u;
+const OP_EC_MOTION_TILE: u32 = 138u;
+const OP_EC_CC_RADIAL_FAST: u32 = 139u;
+const OP_EC_RADIAL_BLUR: u32 = 140u;
+const OP_EC_KEYLIGHT_MATTE: u32 = 141u;
+const OP_EC_KEYLIGHT_APPLY: u32 = 142u;
+const OP_EC_FRACTAL_NOISE: u32 = 143u;
+const OP_EC_ADD_GRAIN: u32 = 144u;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
+}
+
+fn kl_get(c: vec3<f32>, i: u32) -> f32 {
+    if i == 1u { return c.y; }
+    if i == 2u { return c.z; }
+    return c.x;
+}
+
+fn kl_set(c: vec3<f32>, i: u32, v: f32) -> vec3<f32> {
+    if i == 1u { return vec3(c.x, v, c.z); }
+    if i == 2u { return vec3(c.x, c.y, v); }
+    return vec3(v, c.y, c.z);
+}
+
+fn kl_neutralise(c: vec3<f32>, bias: vec3<f32>) -> vec3<f32> {
+    let l = max(luma709(bias), 1e-4);
+    return c * l / max(bias, vec3(1e-4));
+}
+
+fn kl_screen_diff(c: vec3<f32>, pi: u32, o1: u32, o2: u32, bal: f32) -> f32 {
+    return kl_get(c, pi) - (bal * kl_get(c, o1) + (1.0 - bal) * kl_get(c, o2));
+}
+
+fn kl_correct(c: vec3<f32>, sat: f32, contrast: f32, bright: f32) -> vec3<f32> {
+    let l = luma709(c);
+    let s = vec3(l) + (c - vec3(l)) * sat;
+    return ((s - vec3(0.5)) * contrast + vec3(0.5)) * bright;
+}
+
+fn kl_suppress(c_in: vec3<f32>, kind: u32, bal: f32, amt: f32) -> vec3<f32> {
+    if kind == 0u || amt <= 0.0 {
+        return c_in;
+    }
+    var c = c_in;
+    if kind <= 3u {
+        let k = kind - 1u;
+        let a = (k + 1u) % 3u;
+        let b = (k + 2u) % 3u;
+        let lim = kl_get(c, a) * bal + kl_get(c, b) * (1.0 - bal);
+        c = kl_set(c, k, kl_get(c, k) - max(kl_get(c, k) - lim, 0.0) * amt);
+    } else {
+        var third = 2u;
+        if kind == 4u { third = 0u; } else if kind == 5u { third = 1u; }
+        let a = (third + 1u) % 3u;
+        let b = (third + 2u) % 3u;
+        let ex = max(min(kl_get(c, a), kl_get(c, b)) - kl_get(c, third), 0.0) * amt;
+        c = kl_set(c, a, kl_get(c, a) - ex);
+        c = kl_set(c, b, kl_get(c, b) - ex);
+    }
+    return c;
+}
+
+fn ec_lattice_coord(x: f32) -> f32 {
+    return clamp(x, -2147483520.0, 2147483520.0);
+}
+
+fn ec_scaled_lattice(x: f32, scale: f32) -> f32 {
+    let reach = 2.0 * 2147483520.0 / scale;
+    return ec_lattice_coord(clamp(x, -reach, reach) * scale);
+}
+
+fn ec_lattice_val(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+    var h = (u32(ix) * 0x27d4eb2du) ^ (u32(iy) * 0x165667b1u) ^ (u32(iz) * 0x9e3779b9u) ^ (seed * 0x85ebca6bu);
+    h = h ^ (h >> 15u);
+    h = h * 0x2c1b3c6du;
+    h = h ^ (h >> 12u);
+    h = h * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return f32(h & 0xffffu) / 65535.0;
+}
+
+fn ec_fade(t: f32) -> f32 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn ec_value_noise(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let cx = ec_lattice_coord(x);
+    let cy = ec_lattice_coord(y);
+    let cz = ec_lattice_coord(z);
+    let x0 = floor(cx);
+    let y0 = floor(cy);
+    let z0 = floor(cz);
+    let ix = i32(x0);
+    let iy = i32(y0);
+    let iz = i32(z0);
+    let fx = ec_fade(cx - x0);
+    let fy = ec_fade(cy - y0);
+    let fz = ec_fade(cz - z0);
+    let c000 = ec_lattice_val(ix, iy, iz, seed);
+    let c100 = ec_lattice_val(ix + 1, iy, iz, seed);
+    let c010 = ec_lattice_val(ix, iy + 1, iz, seed);
+    let c110 = ec_lattice_val(ix + 1, iy + 1, iz, seed);
+    let c001 = ec_lattice_val(ix, iy, iz + 1, seed);
+    let c101 = ec_lattice_val(ix + 1, iy, iz + 1, seed);
+    let c011 = ec_lattice_val(ix, iy + 1, iz + 1, seed);
+    let c111 = ec_lattice_val(ix + 1, iy + 1, iz + 1, seed);
+    let x00 = c000 + (c100 - c000) * fx;
+    let x10 = c010 + (c110 - c010) * fx;
+    let x01 = c001 + (c101 - c001) * fx;
+    let x11 = c011 + (c111 - c011) * fx;
+    let y0v = x00 + (x10 - x00) * fy;
+    let y1v = x01 + (x11 - x01) * fy;
+    return y0v + (y1v - y0v) * fz;
+}
+
+fn ec_catmull(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    return 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t);
+}
+
+fn ec_typed_slice(ix: i32, iy: i32, iz: i32, tx: f32, ty: f32, seed: u32, nt: u32) -> f32 {
+    if nt == 0u {
+        return ec_lattice_val(ix, iy, iz, seed);
+    }
+    if nt == 1u {
+        let a = ec_lattice_val(ix, iy, iz, seed) + (ec_lattice_val(ix + 1, iy, iz, seed) - ec_lattice_val(ix, iy, iz, seed)) * tx;
+        let b = ec_lattice_val(ix, iy + 1, iz, seed) + (ec_lattice_val(ix + 1, iy + 1, iz, seed) - ec_lattice_val(ix, iy + 1, iz, seed)) * tx;
+        return a + (b - a) * ty;
+    }
+    if nt == 2u {
+        let sx = 1.0 - tx;
+        let wx0 = 0.5 * sx * sx;
+        let wx1 = 0.5 + tx * sx;
+        let wx2 = 0.5 * tx * tx;
+        let sy = 1.0 - ty;
+        let wy0 = 0.5 * sy * sy;
+        let wy1 = 0.5 + ty * sy;
+        let wy2 = 0.5 * ty * ty;
+        let rm1 = wx0 * ec_lattice_val(ix - 1, iy - 1, iz, seed) + wx1 * ec_lattice_val(ix, iy - 1, iz, seed) + wx2 * ec_lattice_val(ix + 1, iy - 1, iz, seed);
+        let r0 = wx0 * ec_lattice_val(ix - 1, iy, iz, seed) + wx1 * ec_lattice_val(ix, iy, iz, seed) + wx2 * ec_lattice_val(ix + 1, iy, iz, seed);
+        let rp1 = wx0 * ec_lattice_val(ix - 1, iy + 1, iz, seed) + wx1 * ec_lattice_val(ix, iy + 1, iz, seed) + wx2 * ec_lattice_val(ix + 1, iy + 1, iz, seed);
+        return wy0 * rm1 + wy1 * r0 + wy2 * rp1;
+    }
+    let rm1 = ec_catmull(ec_lattice_val(ix - 1, iy - 1, iz, seed), ec_lattice_val(ix, iy - 1, iz, seed), ec_lattice_val(ix + 1, iy - 1, iz, seed), ec_lattice_val(ix + 2, iy - 1, iz, seed), tx);
+    let r0 = ec_catmull(ec_lattice_val(ix - 1, iy, iz, seed), ec_lattice_val(ix, iy, iz, seed), ec_lattice_val(ix + 1, iy, iz, seed), ec_lattice_val(ix + 2, iy, iz, seed), tx);
+    let rp1 = ec_catmull(ec_lattice_val(ix - 1, iy + 1, iz, seed), ec_lattice_val(ix, iy + 1, iz, seed), ec_lattice_val(ix + 1, iy + 1, iz, seed), ec_lattice_val(ix + 2, iy + 1, iz, seed), tx);
+    let rp2 = ec_catmull(ec_lattice_val(ix - 1, iy + 2, iz, seed), ec_lattice_val(ix, iy + 2, iz, seed), ec_lattice_val(ix + 1, iy + 2, iz, seed), ec_lattice_val(ix + 2, iy + 2, iz, seed), tx);
+    return ec_catmull(rm1, r0, rp1, rp2, ty);
+}
+
+fn ec_typed_noise(x: f32, y: f32, z: f32, seed: u32, nt: u32) -> f32 {
+    let h = select(0.0, 0.5, nt == 2u);
+    let cx = ec_lattice_coord(x + h);
+    let cy = ec_lattice_coord(y + h);
+    let cz = ec_lattice_coord(z);
+    let x0 = floor(cx);
+    let y0 = floor(cy);
+    let z0 = floor(cz);
+    let ix = i32(x0);
+    let iy = i32(y0);
+    let iz = i32(z0);
+    let tx = cx - x0;
+    let ty = cy - y0;
+    let fz = cz - z0;
+    let s0 = ec_typed_slice(ix, iy, iz, tx, ty, seed, nt);
+    let s1 = ec_typed_slice(ix, iy, iz + 1, tx, ty, seed, nt);
+    let n = s0 + (s1 - s0) * fz;
+    if nt == 2u {
+        return 0.5 + (n - 0.5) * ((181.0 / 231.0) / 0.55);
+    }
+    return n;
+}
+
+fn ec_noise_layer(u: f32, v: f32, evo: f32, z: f32, seed: u32, nt: u32, has_cycle: bool, cyc: vec3<f32>) -> f32 {
+    if has_cycle {
+        let a = ec_typed_noise(u, v, cyc.x + z, seed, nt);
+        let b = ec_typed_noise(u, v, cyc.x - cyc.y + z, seed, nt);
+        return a * (1.0 - cyc.z) + b * cyc.z;
+    }
+    return ec_typed_noise(u, v, evo + z, seed, nt);
+}
+
+fn ec_shape(kind: u32, n: f32) -> f32 {
+    let s = n * 2.0 - 1.0;
+    if kind == 1u { return 1.0 - s * s; }
+    if kind == 2u { return 1.0 - abs(s); }
+    if kind == 3u { let t = 1.0 - abs(s); return t * t; }
+    if kind == 8u { let t = clamp(abs(s) / 0.12, 0.0, 1.0); return 1.0 - t * t; }
+    return n;
+}
+
+fn ec_overflow(v: f32, mode: u32) -> f32 {
+    if mode == 1u { return clamp(0.5 + 0.5 * tanh(2.0 * (v - 0.5)) / tanh(1.0), 0.0, 1.0); }
+    if mode == 2u {
+        let t = v - 2.0 * floor(v * 0.5);
+        return select(t, 2.0 - t, t > 1.0);
+    }
+    if mode == 3u { return v; }
+    return clamp(v, 0.0, 1.0);
+}
+
+fn ec_grain_blend(c: f32, n: f32, mode: u32) -> f32 {
+    var r = c + n * (1.0 - 0.5 * c);
+    if mode == 1u { r = c * (1.0 + n); }
+    else if mode == 2u { r = c + n; }
+    else if mode == 3u { r = 1.0 - (1.0 - c) * (1.0 - abs(n)); }
+    else if mode == 4u { r = c + n * 4.0 * c * (1.0 - c); }
+    return max(r, 0.0);
+}
+
+fn ec_noise_blend(orig: vec4<f32>, src: vec4<f32>, mode: u32) -> vec4<f32> {
+    if mode == 0u { return src; }
+    let da = orig.a;
+    let sa = src.a;
+    let oa = sa + da * (1.0 - sa);
+    if oa <= 1e-6 { return vec4(0.0); }
+    var d = vec3(0.0);
+    if da > 1e-6 { d = orig.rgb / da; }
+    var s = vec3(0.0);
+    if sa > 1e-6 { s = src.rgb / sa; }
+    var b = s;
+    if mode == 2u { return vec4(orig.rgb + src.rgb, clamp(da + sa, 0.0, 1.0)); }
+    else if mode == 3u { b = d * s; }
+    else if mode == 4u { b = d + s - d * s; }
+    else if mode == 5u {
+        b = vec3(
+            select(1.0 - 2.0 * (1.0 - d.x) * (1.0 - s.x), 2.0 * d.x * s.x, d.x < 0.5),
+            select(1.0 - 2.0 * (1.0 - d.y) * (1.0 - s.y), 2.0 * d.y * s.y, d.y < 0.5),
+            select(1.0 - 2.0 * (1.0 - d.z) * (1.0 - s.z), 2.0 * d.z * s.z, d.z < 0.5),
+        );
+    }
+    else if mode == 10u { b = min(d, s); }
+    else if mode == 11u { b = max(d, s); }
+    else if mode == 12u { b = abs(d - s); }
+    let rgb = d * da * (1.0 - sa) + s * sa * (1.0 - da) + b * da * sa;
+    return vec4(rgb, oa);
 }
 
 fn fx_hash3_u32(x: u32, y: u32, z: u32) -> f32 {
@@ -133,6 +417,140 @@ fn ld_or_clear(p: vec2<i32>) -> vec4<f32> {
         return vec4(0.0);
     }
     return textureLoad(src, p, 0);
+}
+
+fn sample_affine(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, pc: vec2<f32>, s: vec2<i32>) -> vec4<f32> {
+    let uu = a * pc.x + c * pc.y + e;
+    let vv = b * pc.x + d * pc.y + f;
+    if uu < -1.0 || vv < -1.0 || uu > f32(s.x) + 1.0 || vv > f32(s.y) + 1.0 {
+        return vec4(0.0);
+    }
+    return sample_bilinear(uu, vv);
+}
+
+fn blend_simple_ch(mode: u32, b: f32, s: f32) -> f32 {
+    if mode == 1u {
+        return b + s;
+    }
+    if mode == 2u {
+        return 1.0 - (1.0 - min(b, 1.0)) * (1.0 - min(s, 1.0));
+    }
+    if mode == 3u {
+        return b * s;
+    }
+    if mode == 4u {
+        if b < 0.5 {
+            return 2.0 * b * s;
+        }
+        return 1.0 - 2.0 * (1.0 - min(b, 1.0)) * (1.0 - min(s, 1.0));
+    }
+    return s;
+}
+
+fn ghost_tr_at(i: u32) -> vec2<f32> {
+    switch i {
+        case 0u: { return u.p2.xy; }
+        case 1u: { return u.p2.zw; }
+        case 2u: { return u.p3.xy; }
+        case 3u: { return u.p3.zw; }
+        case 4u: { return u.p4.xy; }
+        case 5u: { return u.p4.zw; }
+        case 6u: { return u.p5.xy; }
+        default: { return u.p5.zw; }
+    }
+}
+
+fn ghost_hue(i: u32) -> vec3<f32> {
+    switch i & 3u {
+        case 0u: { return vec3<f32>(0.4, 0.6, 1.0); }
+        case 1u: { return vec3<f32>(1.0, 0.5, 0.3); }
+        case 2u: { return vec3<f32>(0.4, 1.0, 0.5); }
+        default: { return vec3<f32>(0.9, 0.4, 1.0); }
+    }
+}
+
+fn ec_dec(c: vec3<f32>) -> vec3<f32> {
+    let m = max(c, vec3(0.0));
+    return vec3(srgb_to_linear1(m.x), srgb_to_linear1(m.y), srgb_to_linear1(m.z));
+}
+
+fn ec_bc_modern(vin: f32, b: f32, c: f32) -> f32 {
+    if vin >= 1.0 { return vin; }
+    var v = max(vin, 0.0);
+    if b != 0.0 {
+        let e = powf(2.0, 1.24 * abs(b));
+        v = 1.0 - powf(1.0 - v, select(1.0 / e, e, b > 0.0));
+    }
+    if c != 0.0 {
+        var g = max(1.0 + 0.53 * abs(c), 0.05);
+        g = select(1.0 / g, g, c > 0.0);
+        if v < 0.5 {
+            v = 0.5 * powf(2.0 * v, g);
+        } else {
+            v = 1.0 - 0.5 * powf(max(2.0 - 2.0 * v, 0.0), g);
+        }
+    }
+    return v;
+}
+
+fn ec_mirror_pow(v: f32, p: f32) -> f32 {
+    let mag = powf(abs(v), p);
+    return select(-mag, mag, v >= 0.0);
+}
+
+fn ec_bw_tint(tint: vec3<f32>, gray: f32) -> vec3<f32> {
+    if gray <= 0.0 { return vec3(0.0); }
+    if gray >= 1.0 { return vec3(gray); }
+    let w = vec3<f32>(0.3, 0.59, 0.11);
+    let d = gray - dot(tint, w);
+    var o = tint + vec3(d);
+    let l = dot(o, w);
+    let n = min(min(o.x, o.y), o.z);
+    let x = max(max(o.x, o.y), o.z);
+    if n < 0.0 && l - n > 1e-9 {
+        o = vec3(l) + (o - vec3(l)) * (l / (l - n));
+    }
+    if x > 1.0 && x - l > 1e-9 {
+        o = vec3(l) + (o - vec3(l)) * ((1.0 - l) / (x - l));
+    }
+    return o;
+}
+
+fn ec_curve_samp(row: i32, v: f32) -> vec4<f32> {
+    let t = clamp(v, 0.0, 1.0) * 255.0;
+    let i0 = i32(floor(t));
+    let i1 = min(i0 + 1, 255);
+    let f = t - f32(i0);
+    return mix(textureLoad(aux, vec2(i0, row), 0), textureLoad(aux, vec2(i1, row), 0), f);
+}
+
+fn ec_adj_sat(s: f32, k: f32) -> f32 {
+    return select(s * (1.0 + k), s + (1.0 - s) * k * min(s, 1.0), k >= 0.0);
+}
+
+fn ec_adj_light(l: f32, k: f32) -> f32 {
+    return select(l * (1.0 + k), l + (1.0 - l) * k, k >= 0.0);
+}
+
+fn load_aux_clamped_zero(x: i32, y: i32, sz: vec2<i32>) -> vec4<f32> {
+    if x < 0 || y < 0 || x >= sz.x || y >= sz.y {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(aux, vec2<i32>(x, y), 0);
+}
+
+fn sample_aux_bilinear(ox: f32, oy: f32, sz: vec2<i32>) -> vec4<f32> {
+    let u0 = ox - 0.5;
+    let v0 = oy - 0.5;
+    let x0 = i32(floor(u0));
+    let y0 = i32(floor(v0));
+    let tx = u0 - f32(x0);
+    let ty = v0 - f32(y0);
+    let a_px = load_aux_clamped_zero(x0, y0, sz);
+    let b_px = load_aux_clamped_zero(x0 + 1, y0, sz);
+    let c_px = load_aux_clamped_zero(x0, y0 + 1, sz);
+    let d_px = load_aux_clamped_zero(x0 + 1, y0 + 1, sz);
+    return mix(mix(a_px, b_px, tx), mix(c_px, d_px, tx), ty);
 }
 
 // `Image::sample_bilinear`: pixel centres at +0.5, transparent outside.
@@ -848,8 +1266,9 @@ fn wheel_smoothstep_wgsl(a: f32, b: f32, x: f32) -> f32 {
 }
 
 fn color_wheels_op(c: vec3<f32>) -> vec3<f32> {
-    var v = enc(c);
     let grade_model = u.i1.x;
+    let hdr_mode = u.i1.y;
+    var v = gs_encode(c, hdr_mode, u.p4.x, u.p4.y);
     let lift_k = u.p0.xyz;
     let gamma_k = u.p1.xyz;
     let gain_k = u.p2.xyz;
@@ -875,11 +1294,12 @@ fn color_wheels_op(c: vec3<f32>) -> vec3<f32> {
         v += offset_k;
     }
 
-    return dec(v);
+    return gs_decode(v, hdr_mode, u.p4.x, u.p4.y);
 }
 
 fn log_wheels_op(c: vec3<f32>) -> vec3<f32> {
-    var v = enc(c);
+    let hdr_mode = u.i1.x;
+    var v = gs_encode(c, hdr_mode, u.p4.x, u.p4.y);
     let l = clamp(0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z, 0.0, 1.0);
     let low_r = u.p0.w;
     let high_r = u.p1.w;
@@ -887,7 +1307,7 @@ fn log_wheels_op(c: vec3<f32>) -> vec3<f32> {
     let w_hi = wheel_smoothstep_wgsl(high_r, 1.0, l);
     let w_mid = clamp(1.0 - w_sh - w_hi, 0.0, 1.0);
     v += u.p0.xyz * w_sh + u.p1.xyz * w_mid + u.p2.xyz * w_hi + u.p3.xyz;
-    return dec(v);
+    return gs_decode(v, hdr_mode, u.p4.x, u.p4.y);
 }
 
 fn hdr_wheels_op(c: vec3<f32>) -> vec3<f32> {
@@ -911,13 +1331,18 @@ fn hdr_wheels_op(c: vec3<f32>) -> vec3<f32> {
     let w4 = exp(-((ev - 2.0) * (ev - 2.0)) * inv_2s2);
     let w5 = wheel_smoothstep_wgsl(3.5 - sigma, 3.5 + sigma, ev);
     let shift = clamp(gl + w0 * z0 + w1 * z1 + w2 * z2 + w3 * z3 + w4 * z4 + w5 * z5, vec3(-12.0), vec3(12.0));
-    return dec(enc(c * exp2(shift)));
+    let out_lin = c * exp2(shift);
+    if u.i1.x != 0u {
+        return out_lin;
+    }
+    return dec(enc(out_lin));
 }
 
 fn rgb_mixer_op(c: vec3<f32>) -> vec3<f32> {
-    let v = enc(c);
+    let hdr_mode = u.i1.x;
+    let v = gs_encode(c, hdr_mode, u.p3.x, u.p3.y);
     let out = vec3(dot(u.p0.xyz, v), dot(u.p1.xyz, v), dot(u.p2.xyz, v));
-    return dec(out);
+    return gs_decode(out, hdr_mode, u.p3.x, u.p3.y);
 }
 
 fn cst_pq_eotf(e: f32) -> f32 {
@@ -1274,12 +1699,13 @@ fn apply_look_wgsl(look: u32, c: vec3<f32>) -> vec3<f32> {
 }
 
 fn lumetri_look_op(c: vec3<f32>) -> vec3<f32> {
-    var v = enc(c);
     let look = u.i1.x;
+    let hdr_mode = u.i1.y;
+    var v = gs_encode(c, hdr_mode, u.p0.y, u.p0.z);
     let look_k = u.p0.x;
     let lk = apply_look_wgsl(look, v);
     v = v + (lk - v) * look_k;
-    return dec(v);
+    return gs_decode(v, hdr_mode, u.p0.y, u.p0.z);
 }
 
 fn lut_at(r: u32, g: u32, b: u32, n: u32) -> vec3<f32> {
@@ -1319,13 +1745,14 @@ fn tetra_lut(c: vec3<f32>, n: u32, dmin: vec3<f32>, dmax: vec3<f32>) -> vec3<f32
 
 fn lut_3d_op(c: vec3<f32>) -> vec3<f32> {
     let n = u.i1.x;
+    let hdr_mode = u.i1.y;
     let dmin = u.p0.xyz;
     let intensity = u.p0.w;
     let dmax = u.p1.xyz;
-    let in_c = enc(c);
+    let in_c = gs_encode(c, hdr_mode, u.p1.w, u.p2.x);
     let lut_c = tetra_lut(in_c, n, dmin, dmax);
     let blended = in_c + (lut_c - in_c) * intensity;
-    return dec(blended);
+    return gs_decode(blended, hdr_mode, u.p1.w, u.p2.x);
 }
 
 const CURVE_LEN: u32 = 1024u;
@@ -1355,20 +1782,29 @@ fn apply_soft_clip_wgsl(v_in: vec3<f32>, low: f32, high: f32) -> vec3<f32> {
     return v;
 }
 
+fn sample_curve_hdr(row: i32, ch: u32, x: f32, hdr: bool) -> f32 {
+    if hdr && x > 1.0 {
+        return textureLoad(aux, vec2<i32>(i32(CURVE_LEN - 1u), row), 0)[ch] + (x - 1.0);
+    }
+    return sample_curve(row, ch, x);
+}
+
 fn lumetri_curves_op(c: vec3<f32>) -> vec3<f32> {
-    var v = enc(c);
     let m = u.i1.x;
+    let hdr_mode = u.i1.y;
+    let is_hdr = hdr_mode != 0u;
+    var v = gs_encode(c, hdr_mode, u.p0.z, u.p0.w);
     if (m & 1u) != 0u {
-        v = vec3(sample_curve(0, 0u, v.x), sample_curve(0, 0u, v.y), sample_curve(0, 0u, v.z));
+        v = vec3(sample_curve_hdr(0, 0u, v.x, is_hdr), sample_curve_hdr(0, 0u, v.y, is_hdr), sample_curve_hdr(0, 0u, v.z, is_hdr));
     }
     if (m & 2u) != 0u {
-        v.x = sample_curve(0, 1u, v.x);
+        v.x = sample_curve_hdr(0, 1u, v.x, is_hdr);
     }
     if (m & 4u) != 0u {
-        v.y = sample_curve(0, 2u, v.y);
+        v.y = sample_curve_hdr(0, 2u, v.y, is_hdr);
     }
     if (m & 8u) != 0u {
-        v.z = sample_curve(0, 3u, v.z);
+        v.z = sample_curve_hdr(0, 3u, v.z, is_hdr);
     }
     let low_soft = u.p0.x;
     let high_soft = u.p0.y;
@@ -1403,7 +1839,7 @@ fn lumetri_curves_op(c: vec3<f32>) -> vec3<f32> {
         }
         v = hsl_to_rgb(h.x, h.y, h.z);
     }
-    return dec(v);
+    return gs_decode(v, hdr_mode, u.p0.z, u.p0.w);
 }
 
 fn cs_band_weight(h: f32, center: f32, hw: f32) -> f32 {
@@ -1416,7 +1852,8 @@ fn cs_band_weight(h: f32, center: f32, hw: f32) -> f32 {
 }
 
 fn color_slice_op(c: vec3<f32>) -> vec3<f32> {
-    var h = rgb_to_hsl(clamp(enc(c), vec3(0.0), vec3(1.0)));
+    let hdr_mode = u.i1.x;
+    var h = rgb_to_hsl(clamp(gs_encode(c, hdr_mode, u.p6.x, u.p6.y), vec3(0.0), vec3(1.0)));
     let gate = smoothstep(0.0, 0.22, h.y);
     if gate <= 1e-5 {
         return c;
@@ -1436,7 +1873,7 @@ fn color_slice_op(c: vec3<f32>) -> vec3<f32> {
     h.y = clamp(h.y * (1.0 + sat_d), 0.0, 1.0);
     let rgb = hsl_to_rgb(h.x, h.y, h.z);
     let den_scale = clamp(1.0 - den_d * 0.45 * smoothstep(0.0, 0.35, h.y), 0.15, 1.85);
-    return dec(rgb * den_scale);
+    return gs_decode(rgb * den_scale, hdr_mode, u.p6.x, u.p6.y);
 }
 
 const CW_W: u32 = 128u;
@@ -1459,8 +1896,9 @@ fn sample_warper_2d(u_c: f32, v_c: f32) -> vec4<f32> {
 }
 
 fn color_warper_op(c: vec3<f32>) -> vec3<f32> {
-    var h = rgb_to_hsl(clamp(enc(c), vec3(0.0), vec3(1.0)));
     let m = u.i1.x;
+    let hdr_mode = u.i1.y;
+    var h = rgb_to_hsl(clamp(gs_encode(c, hdr_mode, u.p0.x, u.p0.y), vec3(0.0), vec3(1.0)));
     if (m & 1u) != 0u {
         let s = sample_warper_2d(h.x, h.y);
         let s2 = clamp(sqrt(s.x * s.x + s.y * s.y), 0.0, 1.0);
@@ -1474,7 +1912,7 @@ fn color_warper_op(c: vec3<f32>) -> vec3<f32> {
         h.y = clamp(h.y * (1.0 + s.z * 1.5), 0.0, 1.0);
         h.z = clamp(h.z + s.w * 0.4, 0.0, 1.0);
     }
-    return dec(hsl_to_rgb(h.x, h.y, h.z));
+    return gs_decode(hsl_to_rgb(h.x, h.y, h.z), hdr_mode, u.p0.x, u.p0.y);
 }
 
 fn range_gate_wgsl(val: f32, lo: f32, hi: f32, soft: f32) -> f32 {
@@ -1554,25 +1992,28 @@ fn hsl_key_px(p: vec2<i32>) -> vec4<f32> {
 
 fn hsl_morph_px(p: vec2<i32>) -> vec4<f32> {
     let s = size();
-    let orig_m = ld(p).r;
-    let r = clamp(i32(u.i1.x), 1, 3);
+    let cur = ld(p);
+    let r = clamp(i32(u.i1.x), 1, 16);
     let dilate = u.i1.y != 0u;
+    let vertical = u.i1.z != 0u;
     let strength = clamp(u.p0.x, 0.0, 1.0);
-    var best = orig_m;
+    var best = cur.r;
+    if !vertical {
+        let x0 = max(0, p.x - r);
+        let x1 = min(s.x - 1, p.x + r);
+        for (var xx = x0; xx <= x1; xx++) {
+            let v = ld(vec2(xx, p.y)).r;
+            best = select(min(best, v), max(best, v), dilate);
+        }
+        return vec4(best, cur.r, 0.0, 1.0);
+    }
     let y0 = max(0, p.y - r);
     let y1 = min(s.y - 1, p.y + r);
-    let x0 = max(0, p.x - r);
-    let x1 = min(s.x - 1, p.x + r);
     for (var yy = y0; yy <= y1; yy++) {
-        for (var xx = x0; xx <= x1; xx++) {
-            let v = ld(vec2(xx, yy)).r;
-            if dilate {
-                best = max(best, v);
-            } else {
-                best = min(best, v);
-            }
-        }
+        let v = ld(vec2(p.x, yy)).r;
+        best = select(min(best, v), max(best, v), dilate);
     }
+    let orig_m = cur.g;
     return vec4(orig_m + (best - orig_m) * strength, 0.0, 0.0, 1.0);
 }
 
@@ -1603,9 +2044,9 @@ fn node_key_finish_px(p: vec2<i32>) -> vec4<f32> {
 fn hsl_median_px(p: vec2<i32>) -> vec4<f32> {
     let s = size();
     let orig_m = ld(p).r;
-    let r = clamp(i32(u.i1.x), 1, 3);
+    let r = clamp(i32(u.i1.x), 1, 6);
     let denoise = clamp(u.p0.x, 0.0, 1.0);
-    var win: array<f32, 49>;
+    var win: array<f32, 169>;
     var count: i32 = 0;
     let y0 = max(0, p.y - r);
     let y1 = min(s.y - 1, p.y + r);
@@ -1890,6 +2331,225 @@ fn dag_vfx_apply_settings(
     if (ch_bits & 4u) != 0u { res.z = (base.z + (out_px.z - base.z) * k) * mul; }
     if (ch_bits & 8u) != 0u { res.w = (base.w + (out_px.w - base.w) * k) * mul; }
     return res;
+}
+
+fn level_ch_eval(v: f32, ib: f32, iw: f32, g_inv: f32, ob: f32, ow: f32, cb: bool, cw: bool) -> f32 {
+    var t = (v - ib) / (iw - ib);
+    if cb { t = max(t, 0.0); }
+    if cw { t = min(t, 1.0); }
+    let g = select(-powf(-t, g_inv), powf(t, g_inv), t >= 0.0);
+    return ob + g * (ow - ob);
+}
+
+fn levels_full_px(p: vec2<i32>) -> vec4<f32> {
+    let o = ld(p);
+    let a = o.a;
+    let c = select(vec3(0.0), o.rgb / a, a > 1e-6);
+    let cm = u.i1.x;
+    var e = vec3(
+        level_ch_eval(enc(c).x, u.p0.x, u.p0.y, u.p0.z, u.p0.w, u.p1.x, (cm & 1u) != 0u, (cm & 2u) != 0u),
+        level_ch_eval(enc(c).y, u.p0.x, u.p0.y, u.p0.z, u.p0.w, u.p1.x, (cm & 1u) != 0u, (cm & 2u) != 0u),
+        level_ch_eval(enc(c).z, u.p0.x, u.p0.y, u.p0.z, u.p0.w, u.p1.x, (cm & 1u) != 0u, (cm & 2u) != 0u),
+    );
+    e.x = level_ch_eval(e.x, u.p1.y, u.p1.z, u.p1.w, u.p2.x, u.p2.y, (cm & 4u) != 0u, (cm & 8u) != 0u);
+    e.y = level_ch_eval(e.y, u.p2.z, u.p2.w, u.p3.x, u.p3.y, u.p3.z, (cm & 16u) != 0u, (cm & 32u) != 0u);
+    e.z = level_ch_eval(e.z, u.p3.w, u.p4.x, u.p4.y, u.p4.z, u.p4.w, (cm & 64u) != 0u, (cm & 128u) != 0u);
+    let na = clamp(level_ch_eval(a, u.p5.x, u.p5.y, u.p5.z, u.p5.w, u.p6.x, (cm & 256u) != 0u, (cm & 512u) != 0u), 0.0, 1.0);
+    let out_rgb = dec(e);
+    return vec4(out_rgb * na, na);
+}
+
+fn glow_sep_ch(op: u32, b: f32, s: f32) -> f32 {
+    switch op {
+        case 2u: { return b * s; }
+        case 3u: { return b + s - b * s; }
+        case 4u: { return select(1.0 - 2.0 * (1.0 - b) * (1.0 - s), 2.0 * b * s, b <= 0.5); }
+        case 5u: {
+            if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b); }
+            let d = select(sqrt(max(b, 0.0)), ((16.0 * b - 12.0) * b + 4.0) * b, b <= 0.25);
+            return b + (2.0 * s - 1.0) * (d - b);
+        }
+        case 6u: { return select(1.0 - 2.0 * (1.0 - s) * (1.0 - b), 2.0 * s * b, s <= 0.5); }
+        case 7u: { return select(min(1.0, b / max(1.0 - s, 1e-6)), 1.0, s >= 1.0); }
+        case 8u: { return select(1.0 - min(1.0, (1.0 - b) / max(s, 1e-6)), 0.0, s <= 0.0); }
+        case 9u: { return min(b, s); }
+        case 10u: { return max(b, s); }
+        case 11u: { return abs(b - s); }
+        case 12u: { return b + s - 2.0 * b * s; }
+        default: { return b + s; }
+    }
+}
+
+fn glow_lum(c: vec3<f32>) -> f32 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+}
+
+fn glow_sat(c: vec3<f32>) -> f32 {
+    return max(c.x, max(c.y, c.z)) - min(c.x, min(c.y, c.z));
+}
+
+fn glow_clip(c: vec3<f32>) -> vec3<f32> {
+    let l = glow_lum(c);
+    let n = min(c.x, min(c.y, c.z));
+    let x = max(c.x, max(c.y, c.z));
+    var r = c;
+    if n < 0.0 { r = vec3(l) + (r - vec3(l)) * l / max(l - n, 1e-6); }
+    if x > 1.0 { r = vec3(l) + (r - vec3(l)) * (1.0 - l) / max(x - l, 1e-6); }
+    return r;
+}
+
+fn glow_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    return glow_clip(c + vec3(l - glow_lum(c)));
+}
+
+fn glow_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let mn = min(c.x, min(c.y, c.z));
+    let mx = max(c.x, max(c.y, c.z));
+    if mx <= mn { return vec3(0.0); }
+    return (c - vec3(mn)) * (s / (mx - mn));
+}
+
+fn glow_blend_pixel(op: u32, dst: vec4<f32>, src_px: vec4<f32>) -> vec4<f32> {
+    let sa = src_px.a;
+    let da = dst.a;
+    if op == 0u {
+        let k = 1.0 - sa;
+        return vec4(src_px.rgb + dst.rgb * k, clamp(sa + da * k, 0.0, 1.0));
+    }
+    if sa <= 0.0 { return dst; }
+    if da <= 0.0 { return vec4(src_px.rgb, clamp(sa, 0.0, 1.0)); }
+    let cs = clamp(src_px.rgb / sa, vec3(0.0), vec3(1.0));
+    let cb = clamp(dst.rgb / da, vec3(0.0), vec3(1.0));
+    var b = vec3(0.0);
+    if op >= 13u {
+        switch op {
+            case 13u: { b = glow_set_lum(glow_set_sat(cs, glow_sat(cb)), glow_lum(cb)); }
+            case 14u: { b = glow_set_lum(glow_set_sat(cb, glow_sat(cs)), glow_lum(cb)); }
+            case 15u: { b = glow_set_lum(cs, glow_lum(cb)); }
+            default: { b = glow_set_lum(cb, glow_lum(cs)); }
+        }
+    } else {
+        b = vec3(glow_sep_ch(op, cb.x, cs.x), glow_sep_ch(op, cb.y, cs.y), glow_sep_ch(op, cb.z, cs.z));
+    }
+    let out_rgb = (1.0 - da) * src_px.rgb + (1.0 - sa) * dst.rgb + sa * da * b;
+    return vec4(out_rgb, clamp(sa + da - sa * da, 0.0, 1.0));
+}
+
+fn u64_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let a0 = a.x & 0xFFFFu;
+    let a1 = a.x >> 16u;
+    let b0 = b.x & 0xFFFFu;
+    let b1 = b.x >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    let lo = (p00 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
+    let hi = a.x * b.y + a.y * b.x + p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return vec2<u32>(lo, hi);
+}
+
+fn u64_shr(a: vec2<u32>, k: u32) -> vec2<u32> {
+    if k >= 32u {
+        return vec2<u32>(a.y >> (k - 32u), 0u);
+    }
+    return vec2<u32>((a.x >> k) | (a.y << (32u - k)), a.y >> k);
+}
+
+fn u64_from_i32(x: i32) -> vec2<u32> {
+    return vec2<u32>(u32(x), select(0u, 0xFFFFFFFFu, x < 0));
+}
+
+fn vfx_hash_u(xi: i32, yi: i32, zi: i32, seed: u32) -> vec2<u32> {
+    let k0 = vec2<u32>(0x7F4A7C15u, 0x9E3779B9u);
+    let k1 = vec2<u32>(0x27D4EB4Fu, 0xC2B2AE3Du);
+    let k2 = vec2<u32>(0x9E3779F9u, 0x165667B1u);
+    let k3 = vec2<u32>(0x165667C5u, 0x27D4EB2Fu);
+    let m1 = vec2<u32>(0x1CE4E5B9u, 0xBF58476Du);
+    let m2 = vec2<u32>(0x133111EBu, 0x94D049BBu);
+    var h = u64_mul(u64_from_i32(xi), k0) ^ u64_mul(u64_from_i32(yi), k1) ^ u64_mul(u64_from_i32(zi), k2) ^ u64_mul(vec2<u32>(seed, 0u), k3);
+    h = h ^ u64_shr(h, 31u);
+    h = u64_mul(h, m1);
+    h = h ^ u64_shr(h, 29u);
+    h = u64_mul(h, m2);
+    return h ^ u64_shr(h, 32u);
+}
+
+fn vfx_hash01(xi: i32, yi: i32, zi: i32, seed: u32) -> f32 {
+    let h = vfx_hash_u(xi, yi, zi, seed);
+    return f32(h.y >> 8u) / 16777216.0;
+}
+
+fn vfx_fade(t: f32) -> f32 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn vfx_grad3(h: vec2<u32>, x: f32, y: f32, z: f32) -> f32 {
+    let m = ((h.y % 12u) * 4u + (h.x % 12u)) % 12u;
+    switch m {
+        case 0u: { return x + y; }
+        case 1u: { return -x + y; }
+        case 2u: { return x - y; }
+        case 3u: { return -x - y; }
+        case 4u: { return x + z; }
+        case 5u: { return -x + z; }
+        case 6u: { return x - z; }
+        case 7u: { return -x - z; }
+        case 8u: { return y + z; }
+        case 9u: { return -y + z; }
+        case 10u: { return y - z; }
+        default: { return -y - z; }
+    }
+}
+
+fn vfx_noise3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let fxi = floor(x);
+    let fyi = floor(y);
+    let fzi = floor(z);
+    let xf = x - fxi;
+    let yf = y - fyi;
+    let zf = z - fzi;
+    let xi = i32(fxi);
+    let yi = i32(fyi);
+    let zi = i32(fzi);
+    let u_f = vfx_fade(xf);
+    let v_f = vfx_fade(yf);
+    let w_f = vfx_fade(zf);
+    let g000 = vfx_grad3(vfx_hash_u(xi, yi, zi, seed), xf, yf, zf);
+    let g100 = vfx_grad3(vfx_hash_u(xi + 1, yi, zi, seed), xf - 1.0, yf, zf);
+    let g010 = vfx_grad3(vfx_hash_u(xi, yi + 1, zi, seed), xf, yf - 1.0, zf);
+    let g110 = vfx_grad3(vfx_hash_u(xi + 1, yi + 1, zi, seed), xf - 1.0, yf - 1.0, zf);
+    let g001 = vfx_grad3(vfx_hash_u(xi, yi, zi + 1, seed), xf, yf, zf - 1.0);
+    let g101 = vfx_grad3(vfx_hash_u(xi + 1, yi, zi + 1, seed), xf - 1.0, yf, zf - 1.0);
+    let g011 = vfx_grad3(vfx_hash_u(xi, yi + 1, zi + 1, seed), xf, yf - 1.0, zf - 1.0);
+    let g111 = vfx_grad3(vfx_hash_u(xi + 1, yi + 1, zi + 1, seed), xf - 1.0, yf - 1.0, zf - 1.0);
+    let x00 = mix(g000, g100, u_f);
+    let x10 = mix(g010, g110, u_f);
+    let x01 = mix(g001, g101, u_f);
+    let x11 = mix(g011, g111, u_f);
+    return mix(mix(x00, x10, v_f), mix(x01, x11, v_f), w_f) * 0.9;
+}
+
+fn vfx_fbm(x: f32, y: f32, z: f32, octaves: f32, seed: u32) -> f32 {
+    let n = clamp(octaves, 1.0, 10.0);
+    var sum = 0.0;
+    var amp = 1.0;
+    var freq = 1.0;
+    var norm = 0.0;
+    var i: u32 = 0u;
+    loop {
+        if f32(i) >= n {
+            break;
+        }
+        let k = min(n - f32(i), 1.0);
+        sum += vfx_noise3(x * freq, y * freq, z * freq + f32(i) * 17.13, seed + i) * amp * k;
+        norm += amp * k;
+        amp *= 0.5;
+        freq *= 2.0;
+        i += 1u;
+    }
+    return sum / max(norm, 1e-6);
 }
 
 fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
@@ -2268,6 +2928,177 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
             let k = 1.0 - 0.5 * sqrt(1.0 - n * n);
             return sample_bilinear(c.x + dxy.x * k, c.y + dxy.y * k);
         }
+        case OP_MOTION_RESAMPLE: {
+            let mask = u.i1.x;
+            let mode = u.i1.y;
+            if mode == 0u {
+                var acc = vec4<f32>(0.0);
+                if (mask & 1u) != 0u {
+                    acc += sample_affine(u.p0.x, u.p0.y, u.p0.z, u.p0.w, u.p1.x, u.p1.y, pc, s);
+                }
+                if (mask & 2u) != 0u {
+                    acc += sample_affine(u.p1.z, u.p1.w, u.p2.x, u.p2.y, u.p2.z, u.p2.w, pc, s);
+                }
+                if (mask & 4u) != 0u {
+                    acc += sample_affine(u.p3.x, u.p3.y, u.p3.z, u.p3.w, u.p4.x, u.p4.y, pc, s);
+                }
+                if (mask & 8u) != 0u {
+                    acc += sample_affine(u.p4.z, u.p4.w, u.p5.x, u.p5.y, u.p5.z, u.p5.w, pc, s);
+                }
+                if (mask & 16u) != 0u {
+                    acc += sample_affine(u.p6.x, u.p6.y, u.p6.z, u.p6.w, u.p7.x, u.p7.y, pc, s);
+                }
+                return acc * 0.2;
+            }
+            var acc = vec4<f32>(0.0);
+            if (mask & 1u) != 0u {
+                acc += sample_affine(u.p0.x, u.p0.y, u.p0.z, u.p0.w, u.p1.x, u.p1.y, pc, s) * u.p6.x;
+            }
+            if (mask & 2u) != 0u {
+                acc += sample_affine(u.p1.z, u.p1.w, u.p2.x, u.p2.y, u.p2.z, u.p2.w, pc, s) * u.p6.y;
+            }
+            if (mask & 4u) != 0u {
+                acc += sample_affine(u.p3.x, u.p3.y, u.p3.z, u.p3.w, u.p4.x, u.p4.y, pc, s) * u.p6.z;
+            }
+            if (mask & 8u) != 0u {
+                acc += sample_affine(u.p4.z, u.p4.w, u.p5.x, u.p5.y, u.p5.z, u.p5.w, pc, s) * u.p6.w;
+            }
+            let part = acc * (1.0 / 7.0);
+            if mode == 2u {
+                return textureLoad(mask_tex, p, 0) + part;
+            }
+            return part;
+        }
+        case OP_RGB_SPLIT: {
+            let amt = u.p0.x;
+            if abs(amt) < 1e-3 {
+                return ld(p);
+            }
+            var ox = u.p0.y * amt;
+            var oy = u.p0.z * amt;
+            if u.i1.x != 0u {
+                let maxd = u.p1.z;
+                ox = (pc.x - u.p1.x) / maxd * amt;
+                oy = (pc.y - u.p1.y) / maxd * amt;
+            }
+            let r = sample_bilinear(pc.x - ox, pc.y - oy);
+            let g = ld(p);
+            let b = sample_bilinear(pc.x + ox, pc.y + oy);
+            let o = vec4<f32>(r.r, g.g, b.b, max(r.a, max(g.a, b.a)));
+            return o + (g - o) * u.p0.w;
+        }
+        case OP_LENS_FLARE: {
+            let c = u.p0.xy;
+            let sc = u.p0.z;
+            let core_k = u.p0.w;
+            let tint_k = u.p1.xyz;
+            let lens = u.i1.x;
+            let ghosts = u.i1.y;
+            let d = length(pc - c) / sc;
+            let core = 0.35 * exp(-d * core_k) + 0.08 * exp(-d * 3.0);
+            var add = vec3<f32>(core);
+            if lens == 1u || lens == 2u {
+                let ring = max(1.0 - abs((d - 0.12) / 0.012), 0.0) * 0.08;
+                add += vec3<f32>(0.6, 0.8, 1.0) * ring;
+            }
+            if lens == 3u {
+                let st = exp(-(abs(pc.y - c.y) / sc) * 160.0) * exp(-(abs(pc.x - c.x) / sc) * 2.0) * 0.5;
+                add += vec3<f32>(0.5, 0.7, 1.0) * st;
+            }
+            let mid = vec2<f32>(f32(s.x), f32(s.y)) * 0.5;
+            for (var i = 0u; i < ghosts; i += 1u) {
+                let tr = ghost_tr_at(i);
+                let gpos = c + (mid - c) * (2.0 * tr.x);
+                let dd = length(pc - gpos) / sc;
+                var gf = max(1.0 - abs((dd - tr.y) / 0.01), 0.0) * 0.12;
+                if dd < tr.y {
+                    gf += 0.05;
+                }
+                add += ghost_hue(i) * gf;
+            }
+            let light = add * tint_k;
+            let m = clamp(max(light.r, max(light.g, light.b)), 0.0, 1.0);
+            let cur = ld(p);
+            return vec4<f32>(cur.rgb + light, cur.a + (1.0 - cur.a) * m);
+        }
+        case OP_MAGNIFY: {
+            let c = u.p0.xy;
+            let mag = u.p0.z;
+            let r = u.p0.w;
+            let fe = u.p1.x;
+            let op = u.p1.y;
+            let sq = u.i1.x != 0u;
+            let mode = u.i1.y;
+            let dxy = pc - c;
+            let d = select(length(dxy), max(abs(dxy.x), abs(dxy.y)), sq);
+            let raw_k = select(clamp(r - d + 0.5, 0.0, 1.0), clamp((r - d) / fe, 0.0, 1.0), fe > 0.0);
+            let k = raw_k * op;
+            let cur = ld(p);
+            if k <= 0.0 {
+                return cur;
+            }
+            let sc_px = sample_bilinear(c.x + dxy.x / mag, c.y + dxy.y / mag);
+            let base_rgb = select(vec3<f32>(0.0), cur.rgb / cur.a, cur.a > 1e-7);
+            let sc_rgb = select(vec3<f32>(0.0), sc_px.rgb / sc_px.a, sc_px.a > 1e-7);
+            let mixed = vec3<f32>(
+                blend_simple_ch(mode, base_rgb.r, sc_rgb.r),
+                blend_simple_ch(mode, base_rgb.g, sc_rgb.g),
+                blend_simple_ch(mode, base_rgb.b, sc_rgb.b),
+            );
+            let out_px = vec4<f32>(mixed * sc_px.a, sc_px.a);
+            return cur + (out_px - cur) * k;
+        }
+        case OP_ROUNDED_CROP: {
+            let l = u.p0.x;
+            let t = u.p0.y;
+            let r = u.p0.z;
+            let b = u.p0.w;
+            let rad = u.p1.x;
+            let fe = u.p1.y;
+            let border = u.p1.z;
+            let bc = u.p2.xyz;
+            let cx = (l + r) * 0.5;
+            let cy = (t + b) * 0.5;
+            let hw = (r - l) * 0.5 - rad;
+            let hh = (b - t) * 0.5 - rad;
+            let qx = abs(pc.x - cx) - hw;
+            let qy = abs(pc.y - cy) - hh;
+            let d = length(vec2<f32>(max(qx, 0.0), max(qy, 0.0))) + min(max(qx, qy), 0.0) - rad;
+            var px = ld(p);
+            if border > 0.0 {
+                let k = clamp(0.5 - d, 0.0, 1.0) - clamp(0.5 - d - border, 0.0, 1.0);
+                if k > 0.0 {
+                    let src_b = vec4<f32>(bc * k, k);
+                    px = src_b + px * (1.0 - k);
+                }
+            }
+            let a = select(clamp(0.5 - d, 0.0, 1.0), clamp(-d / fe, 0.0, 1.0), fe > 0.0);
+            return select(px, px * a, a < 1.0);
+        }
+        case OP_CLONE: {
+            let cols = u.i1.x;
+            let rows = u.i1.y;
+            let mirror = u.i1.z != 0u;
+            let gap = u.p0.x;
+            let tw = u.p0.y;
+            let th = u.p0.z;
+            let sc = u.p0.w;
+            let fw = f32(s.x);
+            let fh = f32(s.y);
+            let ci = min(u32(max(floor(pc.x / (tw + gap)), 0.0)), cols - 1u);
+            let ri = min(u32(max(floor(pc.y / (th + gap)), 0.0)), rows - 1u);
+            let ox = f32(ci) * (tw + gap) + (tw - fw * sc) * 0.5;
+            let oy = f32(ri) * (th + gap) + (th - fh * sc) * 0.5;
+            var uu = (pc.x - ox) / sc;
+            let vv = (pc.y - oy) / sc;
+            if mirror && ((ci + ri) & 1u) == 1u {
+                uu = fw - uu;
+            }
+            if uu < 0.0 || vv < 0.0 || uu > fw || vv > fh {
+                return vec4<f32>(0.0);
+            }
+            return sample_bilinear(uu, vv);
+        }
         case OP_SHADOW_PREP: {
             let dx = u.p0.x;
             let dy = u.p0.y;
@@ -2568,6 +3399,9 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
                     return vec4(gs.rgb, clamp(gs.a, 0.0, 1.0));
                 }
                 default: {
+                    if u.i1.z != 1u {
+                        return glow_blend_pixel(u.i1.z, o, gs);
+                    }
                     return vec4(o.rgb + gs.rgb, clamp(o.a + gs.a * (1.0 - o.a), 0.0, 1.0));
                 }
             }
@@ -2614,6 +3448,207 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
         case OP_NODE_KEY_MIX: {
             return node_key_mix_px(p);
         }
+        case OP_LEVELS_FULL: {
+            return levels_full_px(p);
+        }
+        case OP_FASTBOX_MIX: {
+            let a = select(textureLoad(mask_tex, p, 0), textureLoad(aux, p, 0), u.i1.x != 0u);
+            let b = ld(p);
+            return a + (b - a) * u.p0.x;
+        }
+        case OP_SPACER_FINISH: {
+            var px = ld(p);
+            let rad = u.p1.x;
+            if rad > 0.0 {
+                let cx = (u.p0.x + u.p0.z) * 0.5;
+                let cy = (u.p0.y + u.p0.w) * 0.5;
+                let hx = (u.p0.z - u.p0.x) * 0.5 - rad;
+                let hy = (u.p0.w - u.p0.y) * 0.5 - rad;
+                let qx = abs(pc.x - cx) - hx;
+                let qy = abs(pc.y - cy) - hy;
+                let d = length(max(vec2(qx, qy), vec2(0.0))) + min(max(qx, qy), 0.0) - rad;
+                let a = clamp(0.5 - d, 0.0, 1.0);
+                px *= a;
+            }
+            if u.i1.x != 0u {
+                let k = 1.0 - px.a;
+                let fc = vec3(u.p1.y, u.p1.z, u.p1.w);
+                px = vec4(px.rgb + fc * k, 1.0);
+            }
+            return px;
+        }
+        case OP_STROBE: {
+            let o = ld(p);
+            let a = o.a;
+            if a <= 1e-6 {
+                return o;
+            }
+            let c = o.rgb / a;
+            let lc = u.p0.xyz;
+            let blend = u.p0.w;
+            return vec4((lc + (c - lc) * blend) * a, a);
+        }
+        case OP_LOGO_CUTOUT: {
+            let o = ld(p);
+            if o.a <= 1e-6 {
+                return o;
+            }
+            let bg = u.p0.xyz;
+            let th = u.p0.w;
+            let soft = u.p1.x;
+            let unmult = u.i1.x != 0u;
+            let inv = u.i1.y != 0u;
+            let v = enc(o.rgb / o.a);
+            var a0 = 0.0;
+            for (var k = 0; k < 3; k++) {
+                let d = v[k] - bg[k];
+                let room = select(bg[k], 1.0 - bg[k], d >= 0.0);
+                if room > 1e-6 {
+                    a0 = max(a0, abs(d) / room);
+                }
+            }
+            a0 = clamp(a0, 0.0, 1.0);
+            var a = clamp((a0 - th) / (max(1.0 - th, 1e-3) * soft), 0.0, 1.0);
+            if inv {
+                a = 1.0 - a;
+            }
+            var col = v;
+            if unmult && a0 > 1e-4 && !inv {
+                col = clamp(bg + (v - bg) / a0, vec3(0.0), vec3(1.0));
+            }
+            let na = a * o.a;
+            return vec4(dec(col) * na, na);
+        }
+        case OP_RAMP: {
+            let o = ld(p);
+            let dx = pc.x - u.p0.x;
+            let dy = pc.y - u.p0.y;
+            let vx = u.p0.z;
+            let vy = u.p0.w;
+            let len2 = u.p1.x;
+            let op = u.p1.y;
+            let sc = vec3(u.p1.z, u.p1.w, u.p2.x);
+            let ec = vec3(u.p2.y, u.p2.z, u.p2.w);
+            var t = 0.0;
+            if u.i1.x != 0u {
+                t = sqrt(dx * dx + dy * dy) / sqrt(len2);
+            } else {
+                t = (dx * vx + dy * vy) / len2;
+            }
+            t = clamp(t, 0.0, 1.0);
+            let fg = dec(sc + (ec - sc) * t);
+            let k = 1.0 - op;
+            return vec4(fg * op + o.rgb * k, op + o.a * k);
+        }
+        case OP_FOUR_COLOR_GRADIENT: {
+            let o = ld(p);
+            let blend_exp = u.p2.w;
+            let op = u.p3.w;
+            let pts = array<vec2<f32>, 4>(u.p0.xy, u.p0.zw, u.p1.xy, u.p1.zw);
+            let cols = array<vec3<f32>, 4>(u.p2.xyz, u.p3.xyz, u.p4.xyz, u.p5.xyz);
+            var acc = vec3(0.0);
+            var wsum = 0.0;
+            for (var i = 0; i < 4; i++) {
+                let d = max(length(pc - pts[i]), 1.0);
+                let wgt = 1.0 / powf(d, blend_exp);
+                acc += cols[i] * wgt;
+                wsum += wgt;
+            }
+            let fg = dec(acc / wsum);
+            let k = 1.0 - op;
+            return vec4(fg * op + o.rgb * k, op + o.a * k);
+        }
+        case OP_GRADIENT: {
+            let o = ld(p);
+            let dx = f32(p.x) - u.p0.x;
+            let dy = f32(p.y) - u.p0.y;
+            let vx = u.p0.z;
+            let vy = u.p0.w;
+            let l2 = u.p1.x;
+            let scatter = u.p1.y;
+            let gamma = u.p1.z;
+            let blend = u.p1.w;
+            let along = (dx * vx + dy * vy) / l2;
+            let across = (-dx * vy + dy * vx) / l2;
+            var t = along;
+            switch u.i1.x {
+                case 1u: { t = sqrt(dx * dx + dy * dy) / sqrt(l2); }
+                case 2u: { t = abs(along); }
+                case 3u: { t = abs(along) + abs(across); }
+                default: {}
+            }
+            if scatter > 0.0 {
+                t += (vfx_hash01(p.x, p.y, 0, 13u) - 0.5) * scatter * 0.1;
+            }
+            t = powf(clamp(t, 0.0, 1.0), gamma);
+            let sc = u.p2;
+            let ec = u.p3;
+            let c = dec(sc.rgb + (ec.rgb - sc.rgb) * t);
+            let a = sc.a + (ec.a - sc.a) * t;
+            let g = vec4(c * a, a);
+            return g + (o - g) * blend;
+        }
+        case OP_TURBULENT_DISPLACE: {
+            let kind = u.i1.x;
+            let seed = u.i1.y;
+            let pin = u.i1.z;
+            let amount = u.p0.x;
+            let sz = u.p0.y;
+            let ox = u.p0.z;
+            let oy = u.p0.w;
+            let cplx = u.p1.x;
+            let ex = u.p1.y;
+            let ey = u.p1.z;
+            let ez = u.p1.w;
+            let uu = f32(p.x) / sz + ox;
+            let vv = f32(p.y) / sz + oy;
+            var dx = 0.0;
+            var dy = 0.0;
+            if kind == 0u || kind == 3u {
+                dx = vfx_fbm(uu + ex, vv + ey, ez, cplx, seed);
+                dy = vfx_fbm(uu + ex + 31.7, vv + ey, ez + 3.1, cplx, seed);
+            } else if kind == 1u || kind == 4u || kind == 2u || kind == 5u {
+                let eps = 0.05;
+                let gx = (vfx_fbm(uu + eps + ex, vv + ey, ez, cplx, seed) - vfx_fbm(uu - eps + ex, vv + ey, ez, cplx, seed)) / (2.0 * eps);
+                let gy = (vfx_fbm(uu + ex, vv + eps + ey, ez, cplx, seed) - vfx_fbm(uu + ex, vv - eps + ey, ez, cplx, seed)) / (2.0 * eps);
+                if kind == 1u || kind == 4u {
+                    dx = gx * 0.3;
+                    dy = gy * 0.3;
+                } else {
+                    dx = -gy * 0.3;
+                    dy = gx * 0.3;
+                }
+            } else if kind == 6u {
+                dy = vfx_fbm(uu + ex, vv + ey, ez, cplx, seed);
+            } else if kind == 7u {
+                dx = vfx_fbm(uu + ex, vv + ey, ez, cplx, seed);
+            } else {
+                let q = vfx_fbm(uu + ex, vv + ey, ez, cplx, seed);
+                dx = q;
+                dy = q;
+            }
+            let wf = f32(s.x);
+            let hf = f32(s.y);
+            let px = f32(p.x);
+            let py = f32(p.y);
+            var kx = 1.0;
+            var ky = 1.0;
+            if pin == 1u {
+                let ex_k = smoothstep(1.0, max(wf * 0.1, 2.0), min(px, wf - px));
+                let ey_k = smoothstep(1.0, max(hf * 0.1, 2.0), min(py, hf - py));
+                kx = min(ex_k, ey_k);
+                ky = kx;
+            } else if pin == 2u {
+                kx = smoothstep(1.0, max(wf * 0.1, 2.0), min(px, wf - px));
+                ky = kx;
+            } else if pin == 3u {
+                kx = smoothstep(1.0, max(hf * 0.1, 2.0), min(py, hf - py));
+                ky = kx;
+            }
+            let sx = clamp(f32(p.x) - dx * amount * kx + 0.5, 0.5, wf - 0.5);
+            let sy = clamp(f32(p.y) - dy * amount * ky + 0.5, 0.5, hf - 0.5);
+            return sample_bilinear(sx, sy);
+        }
         case OP_DAG_KEY_COMBINE: {
             return dag_key_combine_px(p);
         }
@@ -2631,6 +3666,1018 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
         }
         case OP_EC_TURBULENT_DISPLACE: {
             return ec_turbulent_displace_px(p);
+        }
+        case OP_ACCUM_WEIGHTED: {
+            return textureLoad(aux, p, 0) + ld(p) * u.p0.x;
+        }
+        case OP_CHANNEL_COPY: {
+            let src_px = ld(p);
+            let ch = u.i1.x;
+            if ch >= 4u {
+                return src_px;
+            }
+            var dst_px = textureLoad(aux, p, 0);
+            if ch == 0u {
+                dst_px.x = src_px.x;
+            } else if ch == 1u {
+                dst_px.y = src_px.y;
+            } else if ch == 2u {
+                dst_px.z = src_px.z;
+            } else {
+                dst_px.w = src_px.w;
+            }
+            return dst_px;
+        }
+        case OP_FOCUS_MIX: {
+            let idx = u.i1.x;
+            let linear = u.i1.y != 0u;
+            let dx = pc.x - u.p0.x;
+            let dy = pc.y - u.p0.y;
+            let d = select(length(vec2(dx, dy)), abs(-dx * u.p0.z + dy * u.p0.w), linear);
+            let a = clamp((d - u.p1.x) / u.p1.y, 0.0, 1.0);
+            let lo = u.p1.z;
+            let hi = u.p1.w;
+            var hit = a >= lo && a < hi;
+            if idx == 1u {
+                hit = a < hi;
+            } else if idx == 4u {
+                hit = a >= lo;
+            }
+            if hit {
+                let t = clamp((a - lo) / (hi - lo), 0.0, 1.0);
+                return mix(textureLoad(aux, p, 0), ld(p), t);
+            }
+            if idx == 1u {
+                return vec4(0.0);
+            }
+            return textureLoad(mask_tex, p, 0);
+        }
+        case OP_FOCUS_SHOW: {
+            let linear = u.i1.x != 0u;
+            let dx = pc.x - u.p0.x;
+            let dy = pc.y - u.p0.y;
+            let d = select(length(vec2(dx, dy)), abs(-dx * u.p0.z + dy * u.p0.w), linear);
+            let a = clamp((d - u.p1.x) / u.p1.y, 0.0, 1.0);
+            let k = (1.0 - a) * 0.35;
+            return vec4(k, 0.0, 0.0, k) + ld(p) * (1.0 - k);
+        }
+        case OP_MEDIAN: {
+            let r = clamp(i32(u.i1.x), 1, 6);
+            var win: array<f32, 169>;
+            var out_px = vec4<f32>(0.0);
+            let side = r * 2 + 1;
+            let count = side * side;
+            let mid_idx = count / 2;
+            for (var c = 0; c < 4; c++) {
+                var n = 0;
+                for (var dy = -r; dy <= r; dy++) {
+                    for (var dx = -r; dx <= r; dx++) {
+                        let px_c = ld(vec2(clamp(p.x + dx, 0, s.x - 1), clamp(p.y + dy, 0, s.y - 1)));
+                        win[n] = px_c[c];
+                        n++;
+                    }
+                }
+                for (var i = 0; i <= mid_idx; i++) {
+                    var min_j = i;
+                    var min_v = win[i];
+                    for (var j = i + 1; j < count; j++) {
+                        if win[j] < min_v {
+                            min_v = win[j];
+                            min_j = j;
+                        }
+                    }
+                    if min_j != i {
+                        win[min_j] = win[i];
+                        win[i] = min_v;
+                    }
+                }
+                out_px[c] = win[mid_idx];
+            }
+            return out_px;
+        }
+        case OP_LONG_SHADOW_INIT: {
+            let d = select(1e30, 0.0, ld(p).w > 0.5);
+            return vec4(d, 0.0, 0.0, 0.0);
+        }
+        case OP_LONG_SHADOW_STEP: {
+            var v = ld(p).x;
+            let step_s = u.p0.z;
+            let sx = round(f32(p.x) - u.p0.x * step_s);
+            let sy = round(f32(p.y) - u.p0.y * step_s);
+            if sx >= 0.0 && sy >= 0.0 && sx < f32(s.x) && sy < f32(s.y) {
+                let q = ld(vec2(i32(sx), i32(sy))).x + step_s;
+                if q < v {
+                    v = q;
+                }
+            }
+            return vec4(v, 0.0, 0.0, 0.0);
+        }
+        case OP_LONG_SHADOW_MASK: {
+            let v = ld(p).x;
+            let len = u.p0.x;
+            let reach = u.p0.y;
+            let op = u.p0.z;
+            let fade = u.i1.x != 0u;
+            var a = 0.0;
+            if v <= reach {
+                a = select(1.0, 1.0 - v / len, fade) * op;
+            }
+            return vec4(a, 0.0, 0.0, 0.0);
+        }
+        case OP_LONG_SHADOW_FINISH: {
+            let a = ld(p).x;
+            var o = vec4(u.p0.xyz * a, a);
+            if u.i1.x == 0u {
+                let front = textureLoad(aux, p, 0);
+                o = front + o * (1.0 - front.w);
+            }
+            return o;
+        }
+        case OP_LIGHT_LEAKS: {
+            let o_px = ld(p);
+            let c1 = u.p0.xyz;
+            let inten = u.p0.w;
+            let c2 = u.p1.xyz;
+            let scale = u.p1.w;
+            let dx = u.p2.x;
+            let dy = u.p2.y;
+            let t = u.p2.z;
+            let seed = u.i1.x;
+            let mode = u.i1.y;
+            let uu = pc.x / scale;
+            let vv = pc.y / scale;
+            let along = ((pc.x / f32(s.x) - 0.5) * dx + (pc.y / f32(s.y) - 0.5) * dy) * 2.0;
+            let bias = smoothstep_fx(-0.2, 1.0, -along);
+            let n = vfx_fbm(uu + dx * t * 0.3, vv + dy * t * 0.3, t * 0.15, 3.0, seed) * 0.5 + 0.5;
+            let m = vfx_fbm(uu * 0.7 + 5.2, vv * 0.7, t * 0.1 + 9.0, 2.0, seed) * 0.5 + 0.5;
+            let k = smoothstep_fx(0.35, 0.85, n) * bias * inten;
+            let light = mix(c1, c2, m) * k;
+            let base = select(vec3(0.0), o_px.rgb / o_px.a, o_px.a > 1e-6);
+            var col = vec3<f32>(0.0);
+            if mode == 1u {
+                col = base + light;
+            } else if mode == 2u {
+                let sv = mix(base, light + vec3(0.5), min(k, 1.0));
+                for (var c = 0; c < 3; c++) {
+                    col[c] = select(1.0 - 2.0 * (1.0 - min(base[c], 1.0)) * (1.0 - min(sv[c], 1.0)), 2.0 * base[c] * sv[c], base[c] < 0.5);
+                }
+            } else {
+                col = vec3(1.0) - (vec3(1.0) - min(base, vec3(1.0))) * (vec3(1.0) - min(light, vec3(1.0)));
+            }
+            let a = o_px.a + (1.0 - o_px.a) * min(k, 1.0);
+            return vec4(col * a, a);
+        }
+        case OP_LIGHTING_EFFECTS: {
+            let px = ld(p);
+            if px.a <= 1e-6 {
+                return px;
+            }
+            let n_lights = u.i1.x;
+            let white_high = u.i1.y != 0u;
+            let amb = u.p0.xyz;
+            let gloss = u.p0.w;
+            let material = u.p1.x;
+            let exposure = u.p1.y;
+            let bump = u.p1.z;
+            var gx = 0.0;
+            var gy = 0.0;
+            if bump != 0.0 {
+                let px_xp = ld(vec2(min(p.x + 1, s.x - 1), p.y));
+                let px_xm = ld(vec2(max(p.x - 1, 0), p.y));
+                let px_yp = ld(vec2(p.x, min(p.y + 1, s.y - 1)));
+                let px_ym = ld(vec2(p.x, max(p.y - 1, 0)));
+                let lx1 = luma709(select(vec3(0.0), px_xp.rgb / px_xp.a, px_xp.a > 1e-6));
+                let lx0 = luma709(select(vec3(0.0), px_xm.rgb / px_xm.a, px_xm.a > 1e-6));
+                let ly1 = luma709(select(vec3(0.0), px_yp.rgb / px_yp.a, px_yp.a > 1e-6));
+                let ly0 = luma709(select(vec3(0.0), px_ym.rgb / px_ym.a, px_ym.a > 1e-6));
+                let bx1 = select(1.0 - lx1, lx1, white_high);
+                let bx0 = select(1.0 - lx0, lx0, white_high);
+                let by1 = select(1.0 - ly1, ly1, white_high);
+                let by0 = select(1.0 - ly0, ly0, white_high);
+                gx = (bx1 - bx0) * bump;
+                gy = (by1 - by0) * bump;
+            }
+            var light = amb;
+            var spec = vec3<f32>(0.0);
+            for (var i = 0u; i < n_lights; i++) {
+                let l0 = textureLoad(aux, vec2<i32>(i32(i * 3u), 0), 0);
+                let l1 = textureLoad(aux, vec2<i32>(i32(i * 3u + 1u), 0), 0);
+                let l2 = textureLoad(aux, vec2<i32>(i32(i * 3u + 2u), 0), 0);
+                let kind = u32(l0.x + 0.5);
+                let lcol = l0.yzw;
+                let dx = pc.x - l1.x;
+                let dy = pc.y - l1.y;
+                let sr = l2.x;
+                let cr = l2.y;
+                let inten = l2.z;
+                let focus = l2.w;
+                let uu = dx * cr + dy * sr;
+                let vv = -dx * sr + dy * cr;
+                var fall = 1.0;
+                if kind == 2u {
+                    let d = length(vec2(dx, dy)) / l1.z;
+                    let f1 = max(1.0 - d, 0.0);
+                    fall = f1 * f1;
+                } else if kind != 1u {
+                    let d = length(vec2(uu / l1.z, vv / l1.w));
+                    fall = 1.0 - smoothstep_fx(focus * 0.95, 1.0, d);
+                }
+                let lx = select(-dx, cr, kind == 1u);
+                let ly = select(-dy, sr, kind == 1u);
+                let ln = max(length(vec2(lx, ly)), 1e-6);
+                let shade = max(1.0 - (gx * lx + gy * ly) / ln, 0.0);
+                let f2 = fall * fall;
+                let f4 = f2 * f2;
+                let f8 = f4 * f4;
+                light += lcol * inten * fall * shade;
+                spec += lcol * max(gloss, 0.0) * f8 * max(inten, 0.0);
+            }
+            let c = px.rgb / px.a;
+            let sp = spec * (1.0 - material) + spec * c * material;
+            let v = max((c * light + sp) * exposure, vec3(0.0));
+            return vec4(v * px.a, px.a);
+        }
+        case OP_VFX_HIGHLIGHTS: {
+            var px = ld(p);
+            if px.a <= 1e-6 {
+                return vec4(0.0);
+            }
+            let th = u.p0.x;
+            let soft = max(u.p0.y, 1e-3);
+            let sat = u.p0.z;
+            let l_enc = luma709(enc(px.rgb / px.a));
+            let k = smoothstep_fx(th, th + soft, l_enc);
+            px *= k;
+            if abs(sat - 1.0) >= 1e-4 {
+                let l = luma709(px.rgb);
+                px = vec4(max(vec3(l) + (px.rgb - vec3(l)) * sat, vec3(0.0)), px.a);
+            }
+            if u.i1.x != 0u {
+                let l = luma709(px.rgb);
+                px = vec4(u.p1.xyz * (l * 1.5), px.a);
+            }
+            return px;
+        }
+        case OP_LIGHT_COMPOSITE: {
+            var light = ld(p);
+            let screen = u.i1.x != 0u;
+            let only = u.i1.y != 0u;
+            let do_tint = u.i1.z != 0u;
+            let gain = u.p0.xyz;
+            let tint_k = u.p0.w;
+            if do_tint && tint_k > 0.0 {
+                let l = luma709(light.rgb);
+                light = vec4(mix(light.rgb, u.p1.xyz * (l * 1.5), tint_k), light.a);
+            }
+            var base = select(textureLoad(aux, p, 0), vec4(0.0), only);
+            let add = light.rgb * gain;
+            if screen {
+                let a = min(add, vec3(1.0));
+                let rgb = base.rgb + a - min(base.rgb, vec3(1.0)) * a;
+                let na = base.a + (1.0 - base.a) * max(max(a.r, a.g), a.b);
+                return vec4(rgb, na);
+            }
+            let m = clamp(max(max(add.r, add.g), add.b), 0.0, 1.0);
+            return vec4(base.rgb + add, base.a + (1.0 - base.a) * m);
+        }
+        case OP_SOBEL_EDGE: {
+            let th = u.p0.x;
+            let l_at = array<vec2<i32>, 9>(
+                vec2(-1, -1), vec2(0, -1), vec2(1, -1),
+                vec2(-1,  0), vec2(0,  0), vec2(1,  0),
+                vec2(-1,  1), vec2(0,  1), vec2(1,  1),
+            );
+            var lv: array<f32, 9>;
+            for (var i = 0; i < 9; i++) {
+                let sp = ld(vec2(clamp(p.x + l_at[i].x, 0, s.x - 1), clamp(p.y + l_at[i].y, 0, s.y - 1)));
+                lv[i] = linear_to_srgb1(clamp(luma709(sp.rgb), 0.0, 1.0)) * min(sp.a, 1.0);
+            }
+            let gx = lv[2] + 2.0 * lv[5] + lv[8] - lv[0] - 2.0 * lv[3] - lv[6];
+            let gy = lv[6] + 2.0 * lv[7] + lv[8] - lv[0] - 2.0 * lv[1] - lv[2];
+            let mag = sqrt(gx * gx + gy * gy) * 0.25;
+            return vec4(smoothstep_fx(th, th + 0.1, mag), 0.0, 0.0, 0.0);
+        }
+        case OP_EDGE_CLAMP: {
+            return vec4(min(ld(p).x * 3.0, 1.0), 0.0, 0.0, 0.0);
+        }
+        case OP_EDGE_GLOW_FINISH: {
+            let core = textureLoad(mask_tex, p, 0).x;
+            let halo = ld(p).x;
+            let v = (core * 0.6 + halo * 1.6) * u.p0.w;
+            let add = u.p0.xyz * v;
+            var base = select(textureLoad(aux, p, 0), vec4(0.0), u.i1.x != 0u);
+            let m = clamp(max(max(add.r, add.g), add.b), 0.0, 1.0);
+            return vec4(base.rgb + add, base.a + (1.0 - base.a) * m);
+        }
+        case OP_ALPHA_EXTRACT: {
+            return vec4(ld(p).w, 0.0, 0.0, 0.0);
+        }
+        case OP_ALPHA_GLOW_FINISH: {
+            let front = textureLoad(aux, p, 0);
+            let gv = min(ld(p).x * 2.0, 1.0);
+            let bright = u.p0.x;
+            let use_end = u.i1.x != 0u;
+            let fade = u.i1.y != 0u;
+            var k = 0.0;
+            if fade {
+                k = gv * bright;
+            } else if gv > 0.02 {
+                k = bright;
+            }
+            if k <= 0.0 || front.w >= 1.0 {
+                return front;
+            }
+            let sc = u.p0.yzw;
+            let ec = u.p1.xyz;
+            let col = select(sc, mix(ec, sc, gv), use_end);
+            let under = vec4(col * k, k);
+            return front + under * (1.0 - front.w);
+        }
+        case OP_STREAK_STEP: {
+            let cur_px = ld(p);
+            let q = sample_bilinear(pc.x - u.p0.x, pc.y - u.p0.y);
+            return cur_px + q * u.p0.z;
+        }
+        case OP_VOLUMETRIC_RAYS: {
+            let cur_w = i32(u.i1.x);
+            let cur_h = i32(u.i1.y);
+            if p.x >= cur_w || p.y >= cur_h {
+                return vec4(0.0);
+            }
+            let ccx = u.p0.x;
+            let ccy = u.p0.y;
+            let len = u.p0.z;
+            var acc = vec4<f32>(0.0);
+            var wsum = 0.0;
+            for (var i = 0; i < 48; i++) {
+                let fi = f32(i) / 48.0;
+                let t = fi * len;
+                let sp = sample_bilinear_in(pc.x + (ccx - pc.x) * t, pc.y + (ccy - pc.y) * t, vec2<i32>(cur_w, cur_h));
+                let wgt = 1.0 - fi * 0.6;
+                acc += sp * wgt;
+                wsum += wgt;
+            }
+            return acc / wsum;
+        }
+        case OP_TRACK_MATTE: {
+            let mw = i32(u.i1.x);
+            let mh = i32(u.i1.y);
+            let use_luma = u.i1.z != 0u;
+            let reverse = u.i1.w != 0u;
+            let ox = u.p0.x * pc.x + u.p0.z * pc.y + u.p1.x;
+            let oy = u.p0.y * pc.x + u.p0.w * pc.y + u.p1.y;
+            let ms = sample_aux_bilinear(ox, oy, vec2<i32>(mw, mh));
+            var mv = select(ms.a, linear_to_srgb1(clamp(luma709(ms.rgb), 0.0, 1.0)), use_luma);
+            if reverse {
+                mv = 1.0 - mv;
+            }
+            return ld(p) * clamp(mv, 0.0, 1.0);
+        }
+        case OP_EC_BRIGHTNESS_CONTRAST: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let br = u.p0.x;
+            let ct = u.p0.y;
+            var res = vec3<f32>(0.0);
+            if u.i1.x != 0u {
+                let k = select(1.0 + ct, 1.0 / (1.0 - ct * 0.99), ct >= 0.0);
+                res = max((c + vec3(br - 0.5)) * k + vec3(0.5), vec3(0.0));
+            } else {
+                res = vec3(ec_bc_modern(c.x, br, ct), ec_bc_modern(c.y, br, ct), ec_bc_modern(c.z, br, ct));
+            }
+            return vec4(dec(res) * o.a, o.a);
+        }
+        case OP_EC_TRITONE: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let l = clamp(0.299 * c.x + 0.587 * c.y + 0.114 * c.z, 0.0, 1.0);
+            let hi = u.p0.xyz;
+            let mid = u.p1.xyz;
+            let sh = u.p2.xyz;
+            let t = select(mix(mid, hi, (l - 0.5) * 2.0), mix(sh, mid, l * 2.0), l < 0.5);
+            return vec4(dec(mix(c, t, u.p0.w)) * o.a, o.a);
+        }
+        case OP_EC_BLACKWHITE: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let hsl = rgb_to_hsl(c);
+            let hp = hsl.x * 6.0;
+            let idx = i32(floor(hp)) % 6;
+            let frac = hp - floor(hp);
+            var wt_arr = array<f32, 6>(u.p0.x, u.p0.y, u.p0.z, u.p0.w, u.p1.x, u.p1.y);
+            let wt = wt_arr[idx] + (wt_arr[(idx + 1) % 6] - wt_arr[idx]) * frac;
+            let mx = max(max(c.x, c.y), c.z);
+            let mn = min(min(c.x, c.y), c.z);
+            let gray = max(mn + (mx - mn) * wt, 0.0);
+            let res = select(vec3(gray), ec_bw_tint(vec3(u.p1.z, u.p1.w, u.p2.x), gray), u.i1.x != 0u);
+            return vec4(dec(res) * o.a, o.a);
+        }
+        case OP_EC_VIBRANCE: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let hsl = rgb_to_hsl(c);
+            let ns = clamp(hsl.y * (1.0 + u.p0.y) + u.p0.x * (1.0 - hsl.y) * min(hsl.y, 0.5), 0.0, 1.0);
+            return vec4(dec(hsl_to_rgb(hsl.x, ns, hsl.z)) * o.a, o.a);
+        }
+        case OP_EC_EXPOSURE: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let bypass = u.i1.x != 0u;
+            var res = vec3<f32>(0.0);
+            for (var i = 0; i < 3; i++) {
+                let g = u.p0[i];
+                let off = u.p1[i];
+                let gm = u.p2[i];
+                if bypass {
+                    res[i] = ec_mirror_pow(c[i] * g + off, 1.0 / gm);
+                } else {
+                    let lv = ec_mirror_pow(c[i], 2.2);
+                    let ov = ec_mirror_pow(lv * g + off, 1.0 / gm);
+                    res[i] = ec_mirror_pow(ov, 1.0 / 2.2);
+                }
+            }
+            return vec4(ec_dec(res) * o.a, o.a);
+        }
+        case OP_EC_HUESAT: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let hsl = rgb_to_hsl(c);
+            var h2 = hsl.x;
+            var s2 = hsl.y;
+            var l2 = hsl.z;
+            if u.i1.x != 0u {
+                let cl = u.p1.z;
+                h2 = u.p1.x;
+                s2 = u.p1.y;
+                l2 = clamp(hsl.z + cl * select(hsl.z, 1.0 - hsl.z, cl > 0.0), 0.0, 1.0);
+            } else {
+                h2 = hsl.x + u.p0.x;
+                s2 = ec_adj_sat(hsl.y, u.p0.y);
+                l2 = ec_adj_light(hsl.z, u.p0.z);
+                let hdeg = hsl.x * 360.0;
+                let nr = i32(u.i1.y);
+                for (var i = 0; i < nr; i++) {
+                    let r0 = textureLoad(aux, vec2(i * 2, 0), 0);
+                    let r1 = textureLoad(aux, vec2(i * 2 + 1, 0), 0);
+                    let width = (r0.y - r0.x) - floor((r0.y - r0.x) / 360.0) * 360.0;
+                    let d = (hdeg - r0.x) - floor((hdeg - r0.x) / 360.0) * 360.0;
+                    var w = 1.0;
+                    if d > width {
+                        let wa = select(0.0, 1.0 - (d - width) / r0.w, r0.w > 0.0);
+                        let wb = select(0.0, 1.0 - (360.0 - d) / r0.z, r0.z > 0.0);
+                        w = clamp(max(wa, wb), 0.0, 1.0);
+                    }
+                    w *= min(hsl.y * 20.0, 1.0);
+                    if w > 0.0 {
+                        h2 += r1.x * w;
+                        s2 = ec_adj_sat(clamp(s2, 0.0, 1.0), r1.y * w);
+                        l2 = ec_adj_light(l2, r1.z * w);
+                    }
+                }
+                h2 = h2 - floor(h2);
+                s2 = clamp(s2, 0.0, 1.0);
+            }
+            return vec4(dec(hsl_to_rgb(h2, s2, l2)) * o.a, o.a);
+        }
+        case OP_EC_CURVES: {
+            let o = ld(p);
+            let na = ec_curve_samp(1, o.a).x;
+            if o.a <= 1e-6 { return vec4(0.0, 0.0, 0.0, na); }
+            let c = enc(o.rgb / o.a);
+            var res = vec3<f32>(0.0);
+            for (var i = 0; i < 3; i++) {
+                let m = ec_curve_samp(0, c[i]).x;
+                res[i] = ec_curve_samp(0, m)[i + 1];
+            }
+            return vec4(dec(res) * na, na);
+        }
+        case OP_EC_UNMULT: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return vec4(0.0); }
+            let white = u.i1.x != 0u;
+            let decon = u.i1.y != 0u;
+            let clip = u.i1.z != 0u;
+            let level = u.p0.x;
+            let soft = u.p0.y;
+            let c = enc(o.rgb / o.a);
+            let d = clamp(select(max(max(c.x, c.y), c.z), 1.0 - min(min(c.x, c.y), c.z), white), 0.0, 1.0);
+            let start = select(level, 1.0 - level, white);
+            let width = soft * (1.0 - start);
+            var m = select(0.0, 1.0, d > start);
+            if width > 1e-6 {
+                m = clamp((d - start) / width, 0.0, 1.0);
+            }
+            if m <= 1e-6 { return vec4(0.0); }
+            let bg = select(0.0, 1.0, white);
+            var res = c;
+            if decon {
+                res = (c - vec3(bg * (1.0 - m))) / m;
+            }
+            if clip {
+                res = clamp(res, vec3(0.0), vec3(1.0));
+            }
+            let na = o.a * m;
+            return vec4(ec_dec(res) * na, na);
+        }
+        case OP_EC_SPILL: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let k = u.p0.xyz;
+            let amt = u.p0.w;
+            if u.i1.x != 0u {
+                let kg = (k.x + k.y + k.z) / 3.0;
+                let kc = k - vec3(kg);
+                let kn = length(kc);
+                if kn < 1e-5 { return o; }
+                let dir = kc / kn;
+                let g = (c.x + c.y + c.z) / 3.0;
+                let proj = dot(c - vec3(g), dir);
+                if proj <= 0.0 { return o; }
+                return vec4(ec_dec(c - dir * (proj * amt)) * o.a, o.a);
+            }
+            var pi = 0;
+            if k.y >= k.x && k.y >= k.z { pi = 1; } else if k.z >= k.x { pi = 2; }
+            var res = c;
+            if pi == 0 {
+                res.x -= max(res.x - max(res.y, res.z), 0.0) * amt;
+            } else if pi == 1 {
+                res.y -= max(res.y - max(res.x, res.z), 0.0) * amt;
+            } else {
+                res.z -= max(res.z - max(res.x, res.y), 0.0) * amt;
+            }
+            return vec4(ec_dec(res) * o.a, o.a);
+        }
+        case OP_EC_ADV_SPILL_EXCESS: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return vec4(0.0); }
+            let c = enc(o.rgb / o.a);
+            return vec4(
+                max(c.x - max(c.y, c.z), 0.0) * o.a,
+                max(c.y - max(c.x, c.z), 0.0) * o.a,
+                max(c.z - max(c.x, c.y), 0.0) * o.a,
+                0.0,
+            );
+        }
+        case OP_EC_ADV_SPILL: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let ultra = u.i1.x != 0u;
+            let amt = u.p0.x;
+            let range = u.p0.y;
+            let luma_k = u.p0.z;
+            let tol = u.p0.w;
+            let key = u.p1.xyz;
+            let key_hue = u.p1.w;
+            let desat = u.p2.x;
+            let neutral = u.p2.y;
+            let ref_c = select(textureLoad(aux, vec2(0, 0), 0).xyz, key, ultra);
+            var pi = 0;
+            if ref_c.y >= ref_c.x && ref_c.y >= ref_c.z { pi = 1; } else if ref_c.z >= ref_c.x { pi = 2; }
+            var w = 1.0;
+            if tol < 1.0 {
+                let h = rgb_to_hsl(c).x;
+                var d = abs(h - key_hue);
+                d = min(d, 1.0 - d);
+                w = clamp(1.0 - d / max(tol * 0.5, 1e-4), 0.0, 1.0);
+            }
+            var cp = c.x;
+            var o1 = c.y;
+            var o2 = c.z;
+            var lwp = 0.2126;
+            if pi == 1 { cp = c.y; o1 = c.x; o2 = c.z; lwp = 0.7152; }
+            else if pi == 2 { cp = c.z; o1 = c.x; o2 = c.y; lwp = 0.0722; }
+            let mx = max(o1, o2);
+            let avg = 0.5 * (o1 + o2);
+            let limit = mx + (avg - mx) * range;
+            let spill = max(cp - limit, 0.0) * amt * w;
+            var res = c;
+            if pi == 0 { res.x -= spill; } else if pi == 1 { res.y -= spill; } else { res.z -= spill; }
+            let back = spill * lwp * luma_k + spill * neutral / 3.0;
+            res += vec3(back);
+            if desat > 0.0 && spill > 0.0 {
+                let l = luma709(res);
+                let k = min(desat * min(spill * 4.0, 1.0), 1.0);
+                res = mix(res, vec3(l), k);
+            }
+            return vec4(ec_dec(res) * o.a, o.a);
+        }
+        case OP_EC_CHOKER_MORPH: {
+            let r = i32(u.i1.x);
+            let dilate = u.i1.y != 0u;
+            let vert = u.i1.z != 0u;
+            var acc = ld(p).x;
+            for (var d = -r; d <= r; d++) {
+                let q = select(vec2(clamp(p.x + d, 0, s.x - 1), p.y), vec2(p.x, clamp(p.y + d, 0, s.y - 1)), vert);
+                let v = ld(q).x;
+                acc = select(min(acc, v), max(acc, v), dilate);
+            }
+            return vec4(acc, 0.0, 0.0, 0.0);
+        }
+        case OP_EC_CHOKER_APPLY: {
+            let orig = textureLoad(aux, p, 0);
+            var na = orig.a;
+            if u.i1.x == 0u {
+                na = ld(p).x;
+            } else if u.i1.x == 1u {
+                let a0 = textureLoad(mask_tex, p, 0).x;
+                let a1 = ld(p).x;
+                na = a0 + (a1 - a0) * u.p0.x;
+            }
+            if u.i1.y != 0u {
+                let la = srgb_to_linear1(clamp(na, 0.0, 1.0));
+                return vec4(la, la, la, 1.0);
+            }
+            if orig.a > 1e-6 {
+                let k = na / orig.a;
+                return vec4(orig.rgb * k, na);
+            }
+            return vec4(0.0, 0.0, 0.0, na);
+        }
+        case OP_EC_FILL: {
+            let o = ld(p);
+            let a = select(o.a, 1.0 - o.a, u.i1.x != 0u) * u.p0.w;
+            return vec4(u.p0.xyz * a, a);
+        }
+        case OP_EC_CC_VIGNETTE: {
+            let o = ld(p);
+            if o.a <= 1e-6 { return o; }
+            let c = enc(o.rgb / o.a);
+            let r = length(vec2(pc.x - u.p0.y, pc.y - u.p0.z)) / u.p0.w;
+            let f = 1.0 / (1.0 + r * r);
+            var k = 1.0 - u.p0.x * (1.0 - f * f);
+            let pin = u.p1.x;
+            if pin > 0.0 {
+                let l = clamp(luma709(c), 0.0, 1.0);
+                k += (1.0 - k) * pin * l;
+            }
+            return vec4(ec_dec(max(c * k, vec3(0.0))) * o.a, o.a);
+        }
+        case OP_EC_MOTION_TILE: {
+            let mirror = u.i1.x != 0u;
+            let hshift = u.i1.y != 0u;
+            var tx = (pc.x - u.p0.x) / u.p0.z + 0.5;
+            var ty = (pc.y - u.p0.y) / u.p0.w + 0.5;
+            let phase = u.p1.x;
+            if hshift {
+                tx += phase * floor(ty);
+            } else {
+                ty += phase * floor(tx);
+            }
+            let ix = floor(tx);
+            let iy = floor(ty);
+            var fx = tx - ix;
+            var fy = ty - iy;
+            if mirror {
+                let mi = i32(ix) & 1;
+                let mj = i32(iy) & 1;
+                if mi != 0 { fx = 1.0 - fx; }
+                if mj != 0 { fy = 1.0 - fy; }
+            }
+            return sample_clamped(fx * f32(s.x), fy * f32(s.y));
+        }
+        case OP_EC_CC_RADIAL_FAST: {
+            let mode = u.i1.x;
+            let cx = u.p0.x;
+            let cy = u.p0.y;
+            let sv = u.p0.z;
+            let dx = pc.x - cx;
+            let dy = pc.y - cy;
+            let n = clamp(i32(ceil(length(vec2(dx, dy)) * sv)), 2, 64);
+            var acc = vec4<f32>(0.0);
+            if mode == 1u { acc = vec4<f32>(-1e30); }
+            else if mode == 2u { acc = vec4<f32>(1e30); }
+            let denom = f32(n - 1);
+            for (var i = 0; i < n; i++) {
+                let k = 1.0 - sv * f32(i) / denom;
+                let q = sample_bilinear(cx + dx * k, cy + dy * k);
+                if mode == 1u { acc = max(acc, q); }
+                else if mode == 2u { acc = min(acc, q); }
+                else { acc += q / f32(n); }
+            }
+            acc = vec4(clamp(acc.rgb, vec3(0.0), vec3(acc.a)), clamp(acc.a, 0.0, 1.0));
+            return acc;
+        }
+        case OP_EC_KEYLIGHT_MATTE: {
+            let o = ld(p);
+            let c = select(vec3(0.0), enc(o.rgb / o.a), o.a > 1e-6);
+            let pi = u.i1.x;
+            let o1 = u.i1.y;
+            let o2 = u.i1.z;
+            let gain = u.p0.w;
+            let abias = u.p1.xyz;
+            let bal = u.p1.w;
+            let cb = u.p2.x;
+            let cw = u.p2.y;
+            let sd = u.p2.z;
+            let d = kl_screen_diff(kl_neutralise(c, abias), pi, o1, o2, bal);
+            let raw = clamp(1.0 - gain * d / sd, 0.0, 1.0);
+            let m = clamp((raw - cb) / max(cw - cb, 1e-4), 0.0, 1.0);
+            return vec4(m, raw, 0.0, 0.0);
+        }
+        case OP_EC_KEYLIGHT_APPLY: {
+            let flags = u.i1.x;
+            let view = flags & 255u;
+            let unpremul_res = (flags & 256u) != 0u;
+            let fg_cc = (flags & 512u) != 0u;
+            let replace = (flags >> 10u) & 7u;
+            let src_alpha_mode = (flags >> 13u) & 3u;
+            let sup_kind = u.i1.y;
+            let has_frac = u.i1.z != 0u;
+            let idx = u.i1.w;
+            let pi = idx & 3u;
+            let o1 = (idx >> 2u) & 3u;
+            let o2 = (idx >> 4u) & 3u;
+
+            let orig = textureLoad(aux, p, 0);
+            let sa = clamp(orig.a, 0.0, 1.0);
+            let c = select(vec3(0.0), enc(orig.rgb / orig.a), orig.a > 1e-6);
+            let screen = u.p0.xyz;
+            let gain = u.p0.w;
+            let abias = u.p1.xyz;
+            let bal = u.p1.w;
+            let dbias = u.p2.xyz;
+            let sd = u.p2.w;
+            let rc = u.p3.xyz;
+            let frac_sg = u.p3.w;
+
+            var sm = ld(p).x;
+            if has_frac {
+                let m0 = textureLoad(mask_tex, p, 0).x;
+                sm = m0 + (sm - m0) * frac_sg;
+            }
+            let raw = clamp(1.0 - gain * kl_screen_diff(kl_neutralise(c, abias), pi, o1, o2, bal) / sd, 0.0, 1.0);
+            var a = sm;
+            if src_alpha_mode == 1u {
+                a = max(a, sa);
+            } else if src_alpha_mode == 2u {
+                a *= sa;
+            }
+            a = clamp(a, 0.0, 1.0);
+
+            let ar = max(raw, 0.01);
+            var fg = max((c - (1.0 - ar) * screen) / ar, vec3(0.0));
+            let nfg = kl_neutralise(fg, dbias);
+            let spill = max(kl_screen_diff(nfg, pi, o1, o2, bal), 0.0);
+            let l0 = max(luma709(dbias) / max(kl_get(dbias, pi), 1e-4), 1e-4);
+            fg = kl_set(fg, pi, kl_get(fg, pi) - spill / l0);
+            let intermediate = fg;
+
+            let raised = max(sm - raw, 0.0);
+            if raised > 0.0 {
+                if replace == 1u {
+                    fg = fg + (c - fg) * raised;
+                } else if replace == 2u {
+                    fg = rc;
+                } else if replace == 3u {
+                    let l = luma709(c) / max(luma709(rc), 1e-4);
+                    fg = fg + (rc * l - fg) * raised;
+                }
+            }
+            if fg_cc {
+                fg = kl_correct(fg, u.p4.x, u.p4.y, u.p4.z);
+                fg = kl_suppress(fg, sup_kind, u.p4.w, u.p5.w);
+                if any(u.p5.xyz != vec3(0.0)) {
+                    fg = max(fg + u.p5.xyz, vec3(0.0));
+                }
+            }
+            if view == 1u {
+                let v = srgb_to_linear1(sa);
+                return vec4(v, v, v, 1.0);
+            }
+            if view == 2u {
+                var cs = kl_neutralise(c, dbias);
+                let s2 = max(kl_screen_diff(cs, pi, o1, o2, bal), 0.0);
+                cs = kl_set(cs, pi, kl_get(cs, pi) - s2);
+                if fg_cc {
+                    cs = kl_correct(cs, u.p4.x, u.p4.y, u.p4.z);
+                }
+                return vec4(ec_dec(cs), 1.0);
+            }
+            if view == 4u || view == 5u || view == 6u || view == 7u {
+                var gv = sm;
+                if view == 5u || view == 6u { gv = 0.0; }
+                else if view == 7u { gv = a; }
+                let lv = srgb_to_linear1(gv);
+                return vec4(lv, lv, lv, 1.0);
+            }
+            if view == 8u {
+                var sv = 0.5;
+                if a <= 1e-3 { sv = 0.0; } else if a >= 0.999 { sv = 1.0; }
+                let lv = srgb_to_linear1(sv);
+                return vec4(lv, lv, lv, 1.0);
+            }
+            if view == 9u {
+                return vec4(ec_dec(intermediate) * sm, sm);
+            }
+            if unpremul_res {
+                return vec4(ec_dec(fg) * a, a);
+            }
+            return vec4(ec_dec(fg * a) * a, a);
+        }
+        case OP_EC_FRACTAL_NOISE: {
+            let flags = u.i1.x;
+            let kind = flags & 255u;
+            let nt = (flags >> 8u) & 15u;
+            let ovf = (flags >> 12u) & 15u;
+            let inv = (flags & 65536u) != 0u;
+            let has_subrot = (flags & 131072u) != 0u;
+            let has_cycle = (flags & 262144u) != 0u;
+            let seed_base = u.i1.y;
+            let n_oct = u.i1.z;
+            let mode = u.i1.w;
+            let contrast = u.p0.x;
+            let bright = u.p0.y;
+            let sr_rot = u.p0.z;
+            let cr_rot = u.p0.w;
+            let sz = u.p1.xy;
+            let norm = max(u.p1.z, 1e-6);
+            let opacity = u.p1.w;
+            let blend_orig = u.p2.x;
+            let cyc = u.p2.yzw;
+
+            var sum = 0.0;
+            var best = 0.0;
+            for (var o = 0u; o < n_oct; o++) {
+                let r0 = textureLoad(aux, vec2(i32(o), 0), 0);
+                let r1 = textureLoad(aux, vec2(i32(o), 1), 0);
+                let r2 = textureLoad(aux, vec2(i32(o), 2), 0);
+                let dx = pc.x - r0.x;
+                let dy = pc.y - r0.y;
+                var nu = (dx * cr_rot + dy * sr_rot) / sz.x;
+                var nv = (-dx * sr_rot + dy * cr_rot) / sz.y;
+                if has_subrot {
+                    let s = r0.z;
+                    let c = r0.w;
+                    let tu = nu * c + nv * s;
+                    let tv = -nu * s + nv * c;
+                    nu = tu;
+                    nv = tv;
+                }
+                nu = ec_scaled_lattice(nu, r1.x);
+                nv = ec_scaled_lattice(nv, r1.x);
+                let z = r2.x;
+                let seed = seed_base + o;
+                if kind >= 4u && kind <= 6u {
+                    let k = r2.y;
+                    let wa = ec_noise_layer(nu * 0.5, nv * 0.5, r1.w, z + 3.1, seed ^ 0x55u, nt, has_cycle, cyc) - 0.5;
+                    let wb = ec_noise_layer(nu * 0.5, nv * 0.5, r1.w, z + 5.7, seed ^ 0xaau, nt, has_cycle, cyc) - 0.5;
+                    if kind == 5u {
+                        let s = sin(wa * 3.0);
+                        let c = cos(wa * 3.0);
+                        let tu = nu * c - nv * s;
+                        let tv = nu * s + nv * c;
+                        nu = tu;
+                        nv = tv;
+                    } else {
+                        nu += wa * 1.5 * k;
+                        nv += wb * 1.5 * k;
+                    }
+                }
+                let n = ec_shape(kind, ec_noise_layer(nu, nv, r1.w, z, seed, nt, has_cycle, cyc));
+                if kind == 7u {
+                    best = max(best, n * r1.y);
+                }
+                sum += n * r1.y * r1.z;
+            }
+            var val = select(sum / norm, best, kind == 7u);
+            val = ec_overflow((val - 0.5) * contrast + 0.5 + bright, ovf);
+            if inv { val = 1.0 - val; }
+
+            let o = ld(p);
+            let orig_s = vec4(select(vec3(0.0), enc(o.rgb / o.a), o.a > 1e-6) * o.a, o.a);
+            let src_s = vec4(val * opacity, val * opacity, val * opacity, opacity);
+            let out_s = ec_noise_blend(orig_s, src_s, mode);
+            let k = 1.0 - blend_orig;
+            let res_s = orig_s * blend_orig + out_s * o.a * k;
+            if res_s.a <= 1e-6 { return vec4(0.0, 0.0, 0.0, max(res_s.a, 0.0)); }
+            return vec4(ec_dec(res_s.rgb / res_s.a) * res_s.a, res_s.a);
+        }
+        case OP_EC_ADD_GRAIN: {
+            let flags = u.i1.x;
+            let view = flags & 15u;
+            let mode = (flags >> 4u) & 15u;
+            let mono = (flags & 256u) != 0u;
+            let show_box = (flags & 512u) != 0u;
+            let seed = u.i1.y;
+            let amp = u.p0.x;
+            let size = u.p0.y;
+            let aspect = u.p0.z;
+            let sat = u.p0.w;
+            let ch_int = u.p1.xyz;
+            let tint_amt = u.p1.w;
+            let ch_size = u.p2.xyz;
+            let mid = u.p2.w;
+            let tint = u.p3.xyz;
+            let frame = u.p3.w;
+            let tones = u.p4.xyz;
+            let bal = u.p5.xyz;
+            let pr = u.p6;
+            let box_c = u.p7.xyz;
+
+            let orig = ld(p);
+            if view == 0u && show_box {
+                let near_x = abs(pc.x - pr.x) < 0.75 || abs(pc.x - pr.y) < 0.75;
+                let near_y = abs(pc.y - pr.z) < 0.75 || abs(pc.y - pr.w) < 0.75;
+                let on_box = (near_x && pc.y >= pr.z - 0.75 && pc.y < pr.w + 0.75) || (near_y && pc.x >= pr.x - 0.75 && pc.x < pr.y + 0.75);
+                if on_box {
+                    return vec4(ec_dec(box_c), 1.0);
+                }
+            }
+            if view == 0u {
+                let inside = pc.x >= pr.x && pc.x < pr.y && pc.y >= pr.z && pc.y < pr.w;
+                if !inside {
+                    return orig;
+                }
+            }
+            let c = select(vec3(0.0), enc(orig.rgb / orig.a), orig.a > 1e-6);
+            let l = clamp(luma709(c), 0.0, 1.0);
+            let sh = 1.0 - smoothstep(0.0, mid, l);
+            let hi = smoothstep(mid, 1.0, l);
+            let md = 1.0 - sh - hi;
+            let cb0 = textureLoad(aux, vec2(0, 0), 0).xyz;
+            let cb1 = textureLoad(aux, vec2(1, 0), 0).xyz;
+            let cb2 = textureLoad(aux, vec2(2, 0), 0).xyz;
+            let weight = vec3(
+                tones.x * cb0.x * sh + tones.y * cb0.y * md + tones.z * cb0.z * hi,
+                tones.x * cb1.x * sh + tones.y * cb1.y * md + tones.z * cb1.z * hi,
+                tones.x * cb2.x * sh + tones.y * cb2.y * md + tones.z * cb2.z * hi,
+            );
+            if view == 1u {
+                let wv = clamp(weight, vec3(0.0), vec3(1.0));
+                return vec4(ec_dec(wv), 1.0);
+            }
+            if orig.a <= 1e-6 {
+                return orig;
+            }
+            let fx = f32(p.x);
+            let fy = f32(p.y);
+            var g = vec3(0.0);
+            if mono {
+                let s0 = max(size, 0.05);
+                let n0 = ec_value_noise(fx / (s0 * aspect), fy / s0, frame, seed) - 0.5;
+                g = vec3(n0);
+            } else {
+                let s0 = max(size * max(ch_size.x, 0.05), 0.05);
+                let s1 = max(size * max(ch_size.y, 0.05), 0.05);
+                let s2 = max(size * max(ch_size.z, 0.05), 0.05);
+                g = vec3(
+                    ec_value_noise(fx / (s0 * aspect), fy / s0, frame, seed) - 0.5,
+                    ec_value_noise(fx / (s1 * aspect), fy / s1, frame, seed + 101u) - 0.5,
+                    ec_value_noise(fx / (s2 * aspect), fy / s2, frame, seed + 202u) - 0.5,
+                );
+                let gm = (g.x + g.y + g.z) / 3.0;
+                g = vec3(gm) + (g - vec3(gm)) * sat;
+            }
+            if tint_amt > 0.0 {
+                let tl = max(luma709(tint), 1e-3);
+                g *= vec3(1.0 - tint_amt) + tint_amt * tint / tl;
+            }
+            g *= bal * amp * ch_int * weight;
+            let o_s = vec3(
+                ec_grain_blend(c.x, g.x, mode),
+                ec_grain_blend(c.y, g.y, mode),
+                ec_grain_blend(c.z, g.z, mode),
+            );
+            return vec4(ec_dec(o_s) * orig.a, orig.a);
+        }
+        case OP_EC_RADIAL_BLUR: {
+            let zoom = u.i1.x != 0u;
+            let cx = u.p0.x;
+            let cy = u.p0.y;
+            let amt = u.p0.z;
+            let vx = pc.x - cx;
+            let vy = pc.y - cy;
+            let maxx = max(f32(s.x) - 0.5, 0.5);
+            let maxy = max(f32(s.y) - 0.5, 0.5);
+            var acc = vec4<f32>(0.0);
+            for (var i = 0; i < 32; i++) {
+                let t = f32(i) / 31.0 - 0.5;
+                var sx = pc.x;
+                var sy = pc.y;
+                if zoom {
+                    var k = 1.0 + t * amt;
+                    if abs(amt) > 2.0 { k = (t + 0.5) * (1.0 + abs(amt) * 0.5); }
+                    k = max(k, 0.0);
+                    sx = cx + vx * k;
+                    sy = cy + vy * k;
+                } else {
+                    let ang = t * amt * 0.017453292519943295;
+                    let sn = sin(ang);
+                    let cs = cos(ang);
+                    sx = cx + vx * cs - vy * sn;
+                    sy = cy + vx * sn + vy * cs;
+                }
+                acc += sample_bilinear(clamp(sx, 0.5, maxx), clamp(sy, 0.5, maxy)) / 32.0;
+            }
+            return acc;
         }
         default: {
             let o = ld(p);

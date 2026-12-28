@@ -214,6 +214,32 @@ fn effect_tiers_are_ordered() {
     assert!(effect_cost_ms("lumetri") > effect_cost_ms("tint"));
     assert!(effect_cost_ms("tint") > effect_cost_ms("crop"));
     assert_eq!(effect_cost_ms("gaussian_blur"), effect_cost_ms("lumetri"));
+    assert!(effect_cost_ms("ec.time.echo") > effect_cost_ms("tint"));
+}
+
+#[test]
+fn try_plan_frame_gpu_defers_cpu_only_effects() {
+    let (mut p, matte, _ocean, seq) = setup();
+    let gpu_clip = place(&mut p, seq, 0, matte, 0, 24);
+    let cpu_clip = place(&mut p, seq, 0, matte, 24, 24);
+    add_fx(&mut p, seq, gpu_clip, "tint");
+    add_fx(&mut p, seq, cpu_clip, "ec.time.echo");
+
+    let sources = |_: ItemId| None;
+    let r = FrameRate::FPS_24;
+    let opts = crate::RenderOptions::default();
+    let gpu_plan = crate::plan::try_plan_frame_gpu(&p, seq, r.tick_of(5), opts, crate::plan::DeviceCaps::ALL, &sources);
+    assert!(matches!(gpu_plan, Some(crate::plan::FramePlan::Layers { .. })), "GPU-supported effect plans without CPU fallback");
+
+    let cpu_plan = crate::plan::try_plan_frame_gpu(&p, seq, r.tick_of(30), opts, crate::plan::DeviceCaps::ALL, &sources);
+    assert!(cpu_plan.is_none(), "CPU-only effect defers rendering to parallel worker pool instead of running on planning thread");
+
+    let stack_clip = place(&mut p, seq, 0, matte, 48, 24);
+    for fx in ["camera_shake", "rgb_split", "gaussian_blur", "vignette", "lens_flare"] {
+        add_fx(&mut p, seq, stack_clip, fx);
+    }
+    let stack_plan = crate::plan::try_plan_frame_gpu(&p, seq, r.tick_of(55), opts, crate::plan::DeviceCaps::ALL, &sources);
+    assert!(matches!(stack_plan, Some(crate::plan::FramePlan::Layers { .. })), "5-effect stack plans 100% on GPU");
 }
 
 /// Times every standard video effect on a 1080p frame (run with `--release --ignored --nocapture`)

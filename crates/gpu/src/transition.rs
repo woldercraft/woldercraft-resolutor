@@ -43,6 +43,33 @@ fn param_center(effect: &EffectInstance, wf: f32, hf: f32, scale: f32) -> (f32, 
     (x, y)
 }
 
+fn param_seed(effect: &EffectInstance) -> u32 {
+    param_num(effect, "seed").max(0.0) as u32
+}
+
+fn tx_hash(x: i32, y: i32, s: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ s.wrapping_mul(0xCB1A_B31F) ^ 0x9E37_79B9;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+fn tx_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 {
+        return if x < e0 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn tx_bell(p: f32) -> f32 {
+    let t = 4.0 * p * (1.0 - p);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn field_range(w: f32, h: f32, field: &dyn Fn(f32, f32) -> f32) -> (f32, f32) {
     let n = 48;
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -92,6 +119,36 @@ impl PushStage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn draw_mix(&self, (device, queue): (&wgpu::Device, &wgpu::Queue), dst: &wgpu::TextureView, inputs: [&wgpu::TextureView; 2], size: (u32, u32), k: f32) {
+        let mut values = [0.0f32; 40];
+        values[0] = size.0 as f32;
+        values[1] = size.1 as f32;
+        values[2] = 0.5;
+        values[5] = 34.0;
+        values[9] = k;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let uniform =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("push-mix"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("push-mix"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(inputs[0]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(inputs[1]) },
+                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("push-mix") });
+        {
+            let mut pass = super::accum_pass(&mut encoder, dst, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -124,6 +181,26 @@ impl PushStage {
             "cross_zoom" => 11,
             "page_peel" => 12,
             "cube_spin" => 13,
+            "film_dissolve" => 14,
+            "additive_dissolve" => 15,
+            "non_additive_dissolve" => 16,
+            "dip_to_color" => 17,
+            "venetian_blinds" => 18,
+            "checker_wipe" => 19,
+            "gradient_wipe" => 20,
+            "flip_over" => 21,
+            "split" => 22,
+            "center_split" => 23,
+            "band_slide" => 24,
+            "whip" => 25,
+            "glitch" => 26,
+            "flash" => 27,
+            "zoom_blur" => 28,
+            "directional_blur_transition" => 29,
+            "flare" => 30,
+            "light_leak" => 31,
+            "blur_dissolve" => 32,
+            "glow" => 33,
             _ => 0,
         };
 
@@ -134,6 +211,7 @@ impl PushStage {
         let mut param1 = 0.0f32;
         let mut param2 = 0.0f32;
         let mut border_color = [0.0f32; 4];
+        let mut extra = [0.0f32; 24];
 
         if (2..=10).contains(&kind) {
             let aa = [0.5, 1.0, 1.75, 2.5][param_choice(effect, "antialias").min(3) as usize] * scale.clamp(0.25, 1.0);
@@ -247,9 +325,85 @@ impl PushStage {
             param1 = oy;
             param2 = r;
             thr = if shadow { 1.0 } else { 0.0 };
+        } else {
+            match kind {
+                17 => {
+                    border_color = param_color(effect, "color");
+                    param0 = (param_num(effect, "hold") / 100.0).clamp(0.0, 0.9);
+                }
+                20 => {
+                    param0 = (param_num(effect, "softness") / 100.0).max(0.0) + 0.02;
+                }
+                22 => {
+                    param0 = if param_choice(effect, "orientation") == 0 { 1.0 } else { 0.0 };
+                }
+                25 => {
+                    param0 = (param_num(effect, "blur") / 100.0).clamp(0.0, 1.0);
+                }
+                26 => {
+                    param0 = (param_num(effect, "amount") / 100.0).max(0.0);
+                    param1 = param_seed(effect) as f32;
+                    param2 = hf / 1080.0;
+                }
+                27 => {
+                    border_color = param_color(effect, "color");
+                    param0 = (param_num(effect, "intensity") / 100.0).clamp(0.0, 1.0);
+                }
+                28 => {
+                    let (cx, cy) = param_center(effect, wf, hf, scale);
+                    param0 = cx;
+                    param1 = cy;
+                    param2 = param_num(effect, "strength") / 100.0;
+                }
+                29 => {
+                    let r = param_num(effect, "angle").to_radians();
+                    param0 = r.sin();
+                    param1 = -r.cos();
+                    param2 = param_num(effect, "blur").max(0.0) * scale * tx_bell(p);
+                }
+                30 => {
+                    border_color = param_color(effect, "color");
+                    let r = (param_num(effect, "angle") + 90.0).to_radians();
+                    param0 = r.sin();
+                    param1 = -r.cos();
+                    param2 = param_num(effect, "amount") / 100.0;
+                }
+                31 => {
+                    let amt = param_num(effect, "amount") / 100.0;
+                    let seed = param_seed(effect);
+                    let user = param_color(effect, "color");
+                    let cols = [user, [user[0], user[1] * 0.8, user[2] * 0.5, 1.0], [1.0, 0.9, 0.7, 1.0]];
+                    param0 = amt;
+                    for (i, col) in cols.iter().enumerate() {
+                        let ii = i as i32;
+                        let r0 = tx_hash(ii, 1, seed);
+                        let r1 = tx_hash(ii, 2, seed);
+                        let cx = wf * ((r1 - 0.5) * 0.4 + (p - 0.5) * (0.8 + r0));
+                        let cy = hf * (0.2 + 0.6 * tx_hash(ii, 3, seed) + (p - 0.5) * (r1 - 0.5));
+                        let rad = wf.max(hf) * (0.25 + 0.25 * tx_hash(ii, 4, seed));
+                        let base = i * 8;
+                        extra[base] = cx;
+                        extra[base + 1] = cy;
+                        extra[base + 2] = rad;
+                        extra[base + 4] = col[0];
+                        extra[base + 5] = col[1];
+                        extra[base + 6] = col[2];
+                        extra[base + 7] = col[3];
+                    }
+                }
+                32 => {
+                    param0 = tx_smoothstep(0.25, 0.75, p);
+                }
+                33 => {
+                    let inten = param_num(effect, "intensity") / 100.0;
+                    param0 = inten * tx_bell(p) * 2.0;
+                }
+                _ => {}
+            }
         }
 
-        let values = [
+        let mut values = [0.0f32; 40];
+        values[..16].copy_from_slice(&[
             wf,
             hf,
             p,
@@ -266,7 +420,8 @@ impl PushStage {
             border_color[1],
             border_color[2],
             border_color[3],
-        ];
+        ]);
+        values[16..40].copy_from_slice(&extra);
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("push-params"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM });

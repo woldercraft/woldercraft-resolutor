@@ -256,22 +256,25 @@ pub fn grow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 }
 
 /// Accumulate `n` renders of `f(img, k)` for k in −0.5..0.5 (simple motion blur).
-fn motion_blurred(img: &mut Image, n: usize, f: impl Fn(&mut Image, f64) + Sync) {
+/// Reuses one source and one working buffer sequentially across the `n` sub-samples so 4K
+/// frames do not allocate `n` full-frame clones at once.
+fn motion_blurred(img: &mut Image, n: usize, f: impl Fn(&mut Image, f64)) {
     if n <= 1 {
         f(img, 0.0);
         return;
     }
-    let src = img.clone();
-    let parts: Vec<Image> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let mut c = src.clone();
-            f(&mut c, i as f64 / (n - 1) as f64 - 0.5);
-            c
-        })
-        .collect();
+    let (w, h) = (img.w, img.h);
+    let src = std::mem::replace(img, Image::new(w, h));
     let inv = 1.0 / n as f32;
-    img.px.par_iter_mut().enumerate().for_each(|(i, v)| *v = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
+    let mut work = Image::new(w, h);
+    for i in 0..n {
+        if work.w != w || work.h != h || work.px.len() != src.px.len() {
+            work = Image::new(w, h);
+        }
+        work.px.copy_from_slice(&src.px);
+        f(&mut work, i as f64 / (n - 1) as f64 - 0.5);
+        img.px.par_iter_mut().zip(work.px.par_iter()).for_each(|(a, &p)| *a += p * inv);
+    }
 }
 
 /// Move: the layer slides from Offset From to Offset To across the clip.
@@ -321,7 +324,7 @@ pub fn camera_shake(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let zoom = fv(e, "zoom", cx) as f64 / 100.0;
     let octaves = fv(e, "complexity", cx).clamp(1.0, 6.0) as usize;
     let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
-    let fps = cx.env.map_or(30.0, |env| env.frame_rate());
+    let fps = cx.env.map_or(if cx.frame_rate > 0.0 { cx.frame_rate } else { 30.0 }, |env| env.frame_rate());
     let shake = |t: f64, ch: u64| -> f64 {
         let (mut s, mut a, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
         for o in 0..octaves {

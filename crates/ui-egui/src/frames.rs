@@ -929,7 +929,8 @@ impl FrameServer {
         }
         let (target, rev, cur) = (key.target, key.revision, key.frame);
         let span = playback_span(lead, ahead, stride, step, source_bound);
-        let behind = if source_bound { self.plan_lookback(key.target, rate.as_f64()) } else { 0 };
+        let render_bound = !preroll && cost * shown_fps > 1.0;
+        let behind = if source_bound || render_bound { self.plan_lookback(key.target, rate.as_f64()) } else { 0 };
         let wanted = |k: &FrameKey, behind| keeps_playback_job(k.frame - cur, dir, span, behind);
         // Queued jobs of an older revision are dropped, but one already rendering a frame still
         // ahead (or within the 6-frame recent fallback window) is left to finish (#1673): a value
@@ -995,7 +996,19 @@ impl FrameServer {
     /// a source that cannot make the frame rate: the monitor shows the newest picture it has rather
     /// than freezing (#2696).
     pub fn plan_lookback(&self, target: Target, fps: f64) -> i64 {
-        lookback_frames(self.source_estimate_now(target).map(|(_, latency)| latency), fps)
+        let src_lat = self.source_estimate_now(target).map(|(_, latency)| latency);
+        let render_lat = match target {
+            Target::Sequence(..) | Target::SequencePlan(..) => {
+                let c = self.render_cost();
+                (c > 0.015).then_some(c)
+            }
+            _ => None,
+        };
+        let latency = match (src_lat, render_lat) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        lookback_frames(latency, fps)
     }
 
     /// The current per-frame render cost estimate (s), see [`playback_plan`].
@@ -1347,7 +1360,8 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
     let cancelled = job.cancel.load(Ordering::Relaxed);
     sh.in_flight.lock().unwrap_or_else(PoisonError::into_inner).retain(|(k, c, ..)| !(*k == job.key && Arc::ptr_eq(c, &job.cancel)));
     sh.cv.notify_one();
-    if job.prefetch {
+    let is_seq = matches!(job.key.target, Target::Sequence(..) | Target::SequencePlan(..));
+    if (job.prefetch || (is_seq && !job.key.bypass && !cancelled && !loading)) && !preview {
         // Work beyond fetching source frames (decoding is sequential per source and is
         // not saved by skipping frames, so it is left out of the estimate). A cancelled job
         // only tells that the work takes at least this long.
@@ -1921,5 +1935,60 @@ mod tests {
         assert!((20.0..=28.0).contains(&fps), "measured fps={fps}");
         // Stalling for >= 1s after the window rolled drops fps to 0
         assert_eq!(meter.fps_at(t0 + std::time::Duration::from_millis(1650)), Some(0.0));
+    }
+
+    #[test]
+    fn plan_lookback_accounts_for_render_cost_and_keeps_running_jobs() {
+        use super::{FrameKey, FrameServer, PoisonError, playback_plan};
+        use filmcraft_media::generators::GeneratorSource;
+        use filmcraft_media::{Generator, MediaSource};
+        use filmcraft_project::{ItemKind, Label, MediaClip, MediaRef, Project, SequenceSettings, TrackKind};
+        use filmcraft_render::plan::DeviceCaps;
+        use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let r = FrameRate::FPS_24;
+        let mut p = Project::new("RenderBound");
+        let g = GeneratorSource::new(Generator::ColorMatte { color: [0.2, 0.4, 0.8, 1.0] }, 64, 64, r, Tick(4 * TICKS_PER_SECOND));
+        let info = g.info().clone();
+        let item = p.add_item(
+            &info.name.clone(),
+            Label::Iris,
+            ItemKind::Media(Box::new(MediaClip {
+                media: MediaRef::Generator(g.generator.clone()),
+                info,
+                interpret: Default::default(),
+                mark_in: None,
+                mark_out: None,
+                markers: vec![],
+                offline: false,
+                proxy: None,
+                identity: None,
+            })),
+            None,
+        );
+        let seq = p.new_sequence("s", SequenceSettings { width: 64, height: 64, frame_rate: r, ..Default::default() }, 1, 0, None);
+        let ti = p.make_track_item(item, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(96)), r).unwrap();
+        p.sequence_mut(seq).unwrap().video_tracks[0].items.push(ti);
+        let p = Arc::new(p);
+
+        let s = filmcraft_engine::Session::default();
+        let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 2);
+        // Simulate a heavy CPU effect (~300 ms per frame) with fast source decoding (~0 ms).
+        *server.shared.render_cost.lock().unwrap_or_else(PoisonError::into_inner) = 0.30;
+        let target = Target::SequencePlan(seq, DeviceCaps::ALL);
+        let (_, stride) = playback_plan(server.render_cost(), r.as_f64(), server.workers());
+        let back = server.plan_lookback(target, r.as_f64());
+        assert!(back >= stride, "render-bound lookback ({back}) must cover playback stride ({stride})");
+
+        // Insert a running job 2 frames behind the current playhead (within `back`).
+        let running_key = FrameKey { target, frame: 8, size: 64, revision: 1, draft: false, bypass: false };
+        let cancel = Arc::new(AtomicBool::new(false));
+        server.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).push((running_key, cancel.clone(), true, 0));
+
+        let cur_key = FrameKey { frame: 10, ..running_key };
+        server.schedule_playback(cur_key, r, 1.0, &p, 1.0, false);
+        assert!(!cancel.load(Ordering::Relaxed), "render-bound playback must not cancel in-flight jobs within lookback");
     }
 }

@@ -407,6 +407,26 @@ fn cases() -> Vec<(&'static str, Vec<(&'static str, ParamValue)>, bool)> {
             vec![("temperature", fl(10.0)), ("look", ch(1)), ("look_intensity", fl(100.0)), ("wheel_shadows", pt(0.2, -0.1)), ("sharpen", fl(30.0))],
             true,
         ),
+        ("camera_shake", vec![("amount", fl(12.0)), ("zoom", fl(5.0)), ("motion_blur", fl(0.0))], false),
+        ("camera_shake", vec![("amount", fl(16.0)), ("rotation", fl(2.0)), ("zoom", fl(6.0)), ("motion_blur", fl(12.0))], false),
+        ("wiggle", vec![("amount", fl(10.0)), ("rotation", fl(3.0)), ("scale", fl(5.0))], false),
+        ("rgb_split", vec![("amount", fl(10.0)), ("angle", fl(15.0)), ("mode", ch(0))], false),
+        ("rgb_split", vec![("amount", fl(14.0)), ("mode", ch(1)), ("blend", fl(25.0))], false),
+        ("lens_flare", vec![("brightness", fl(120.0)), ("size", fl(80.0)), ("lens_type", ch(0)), ("ghosts", fl(5.0))], false),
+        ("lens_flare", vec![("brightness", fl(90.0)), ("lens_type", ch(1)), ("ghosts", fl(4.0)), ("blend", fl(20.0))], false),
+        ("lens_flare", vec![("brightness", fl(100.0)), ("lens_type", ch(3)), ("ghosts", fl(6.0))], false),
+        ("grow", vec![("from", fl(100.0)), ("to", fl(140.0))], false),
+        ("shrink", vec![("from", fl(150.0)), ("to", fl(100.0))], false),
+        ("spin", vec![("amount", fl(45.0)), ("scale", fl(120.0))], false),
+        ("move", vec![("from", pt(0.0, 0.0)), ("to", pt(20.0, -10.0)), ("motion_blur", fl(0.0))], false),
+        ("magnify", vec![("magnification", fl(180.0)), ("size", fl(12.0)), ("feather", fl(4.0)), ("shape", ch(0))], false),
+        ("magnify", vec![("magnification", fl(150.0)), ("size", fl(10.0)), ("shape", ch(1)), ("mode", ch(1))], false),
+        (
+            "rounded_crop",
+            vec![("left", fl(10.0)), ("top", fl(10.0)), ("right", fl(10.0)), ("bottom", fl(10.0)), ("radius", fl(6.0)), ("border", fl(2.0))],
+            false,
+        ),
+        ("clone", vec![("columns", fl(2.0)), ("rows", fl(2.0)), ("gap", fl(2.0)), ("mirror", ParamValue::Bool(true))], false),
     ]
 }
 
@@ -711,10 +731,10 @@ fn lumetri_unsupported_sections_fall_back() {
     let op = FxOp::eval(&e, &cx(Tick::ZERO, 1.0), w, h);
     assert!(op.as_ref().is_some_and(FxOp::gpu_ok));
 
-    // look > 8 (falls back to CPU)
+    // look > 8 (identity on GPU)
     let e = effect("lumetri", &[("look", ch(9))]);
     let op = FxOp::eval(&e, &cx(Tick::ZERO, 1.0), w, h);
-    assert!(op.as_ref().is_some_and(|o| !o.gpu_ok()));
+    assert!(op.as_ref().is_some_and(FxOp::gpu_ok));
 
     // curve_luma modified (SDR: GPU supported)
     let e = effect("lumetri", &[("curve_luma", ParamValue::Curve(vec![[0.0, 0.1], [1.0, 0.9]]))]);
@@ -741,12 +761,14 @@ fn lumetri_unsupported_sections_fall_back() {
     let op = FxOp::eval(&e, &cx(Tick::ZERO, 1.0), w, h);
     assert!(op.as_ref().is_some_and(FxOp::gpu_ok));
 
-    // HSL secondary with denoise radius > 3 (falls back to CPU)
+    // HSL secondary with denoise radius <= 6 (GPU supported); > 6 (falls back to CPU)
     let e = effect("lumetri", &[("hsl_on", ParamValue::Bool(true)), ("hsl_denoise", fl(100.0))]);
     let op = FxOp::eval(&e, &cx(Tick::ZERO, 2.0), w, h);
-    assert!(op.as_ref().is_some_and(|o| !o.gpu_ok()));
+    assert!(op.as_ref().is_some_and(FxOp::gpu_ok));
+    let op_huge = FxOp::eval(&e, &cx(Tick::ZERO, 3.0), w, h);
+    assert!(op_huge.as_ref().is_some_and(|o| !o.gpu_ok()));
 
-    // HDR working space: basic Lumetri runs on GPU; secondary sections fall back to CPU
+    // HDR working space: basic and secondary Lumetri run on GPU
     let mut cx_hdr = cx(Tick::ZERO, 1.0);
     cx_hdr.working = filmcraft_color::WorkingSpace::Rec2100Pq;
     let e = effect("lumetri", &[]);
@@ -754,7 +776,7 @@ fn lumetri_unsupported_sections_fall_back() {
     assert!(op.as_ref().is_some_and(FxOp::gpu_ok));
     let e_sec = effect("lumetri", &[("wheel_midtones_l", fl(20.0))]);
     let op_sec = FxOp::eval(&e_sec, &cx_hdr, w, h);
-    assert!(op_sec.as_ref().is_some_and(|o| !o.gpu_ok()));
+    assert!(op_sec.as_ref().is_some_and(FxOp::gpu_ok));
 }
 
 /// Layers with effect chains in a composited plan — YUV and RGBA sources, a decimated working
@@ -1798,5 +1820,724 @@ fn gpu_ec_turbulentdisplace_matches_cpu() {
             worst <= 5e-4 && flips <= FLIPS,
             "ec.distort.turbulentdisplace ({kind}, {pin}, {cycle_on}) CPU/GPU mismatch worst={worst:.2e}, flips={flips:.4}"
         );
+    }
+}
+
+#[test]
+fn gpu_stage0_fallback_closures_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let a = (0.3 + 0.7 * u).min(1.0);
+            px.extend_from_slice(&[u * a, v * a, 0.4 * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        (
+            "ec.color.levels (per-channel + unclipped)",
+            effect("ec.color.levels", &[("redInBlack", fl(0.2)), ("alphaOutWhite", fl(0.8)), ("clipToOutputBlack", ParamValue::Choice(0))]),
+            2e-4,
+        ),
+        (
+            "ec.stylize.glow (Multiply)",
+            effect("ec.stylize.glow", &[("threshold", fl(20.0)), ("radius", fl(6.0)), ("glowOperation", ParamValue::Choice(2))]),
+            5e-4,
+        ),
+        (
+            "ec.stylize.glow (Color)",
+            effect("ec.stylize.glow", &[("threshold", fl(20.0)), ("radius", fl(6.0)), ("glowOperation", ParamValue::Choice(15))]),
+            1e-2,
+        ),
+        ("ec.blur.fastbox (fractional 2.5)", effect("ec.blur.fastbox", &[("radius", fl(2.5)), ("iterations", fl(2.0))]), 5e-4),
+        (
+            "transform (shutter motion blur)",
+            effect("transform", &[("position", ParamValue::Vec2(Vec2::new(20.0, 14.0))), ("shutter_override", ParamValue::Bool(true))]),
+            5e-4,
+        ),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_lumetri_hdr_secondary_and_large_hsl_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u * 2.5, v * 1.8, 0.4 + 0.8 * u, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+
+    // 1. HDR (PQ) + secondary wheels + curves + look + look > 8 fallback identity
+    let mut e_hdr = effect(
+        "lumetri",
+        &[
+            ("hdr_white", fl(1000.0)),
+            ("exposure", fl(0.5)),
+            ("creative_on", ParamValue::Bool(true)),
+            ("look", ParamValue::Choice(2)),
+            ("look_intensity", fl(75.0)),
+            ("wheels_on", ParamValue::Bool(true)),
+            ("wheel_shadows", ParamValue::Vec2(Vec2::new(0.2, -0.1))),
+            ("wheel_highlights_l", fl(15.0)),
+            ("curves_on", ParamValue::Bool(true)),
+            ("curve_luma", ParamValue::Curve(vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]])),
+        ],
+    );
+    let op_hdr = FxOp::eval(&e_hdr, &cx(Tick::ZERO, 1.0), w as usize, h as usize).expect("hdr secondary eval");
+    assert!(op_hdr.gpu_ok(), "HDR + secondary stages must be gpu_ok");
+    let mut cpu_hdr = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+    op_hdr.apply(&mut cpu_hdr);
+    let (_, _, gpu_hdr) = c.effect_image(&frame, &LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op_hdr] }).expect("hdr gpu");
+    let (worst_hdr, flips_hdr) = compare(&cpu_hdr.px, &gpu_hdr);
+    assert!(worst_hdr <= 1e-3 && flips_hdr <= FLIPS, "lumetri HDR secondary: worst={worst_hdr:.2e}, flips={flips_hdr:.4}");
+
+    // 2. look > 8 stays on GPU as identity
+    e_hdr.param_mut("look").unwrap().value = ParamValue::Choice(12);
+    let op_look = FxOp::eval(&e_hdr, &cx(Tick::ZERO, 1.0), w as usize, h as usize).expect("look > 8 eval");
+    assert!(op_look.gpu_ok(), "look > 8 must stay gpu_ok");
+
+    // 3. Large HSL denoise/morph radius (px_scale = 2.0 -> denoise_r = 6, in_out_r = 6)
+    let e_hsl = effect(
+        "lumetri",
+        &[
+            ("hsl_on", ParamValue::Bool(true)),
+            ("hsl_hue", fl(60.0)),
+            ("hsl_hue_range", fl(90.0)),
+            ("hsl_denoise", fl(100.0)),
+            ("hsl_in_out", fl(100.0)),
+            ("hsl_sat", fl(150.0)),
+        ],
+    );
+    let op_hsl = FxOp::eval(&e_hsl, &cx(Tick::ZERO, 2.0), w as usize, h as usize).expect("large hsl eval");
+    assert!(op_hsl.gpu_ok(), "large HSL denoise/morph must be gpu_ok");
+    let mut cpu_hsl = filmcraft_render::Image { w: w as usize, h: h as usize, px };
+    op_hsl.apply(&mut cpu_hsl);
+    let (_, _, gpu_hsl) = c.effect_image(&frame, &LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op_hsl] }).expect("hsl gpu");
+    let (worst_hsl, flips_hsl) = compare(&cpu_hsl.px, &gpu_hsl);
+    assert!(worst_hsl <= 5e-4 && flips_hsl <= FLIPS, "large HSL: worst={worst_hsl:.2e}, flips={flips_hsl:.4}");
+}
+
+#[test]
+fn gpu_batch_1b1_native_effects_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let a = (0.35 + 0.65 * u).min(1.0);
+            px.extend_from_slice(&[u * a, v * a, 0.5 * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("rotate_3d", effect("rotate_3d", &[("rot_x", fl(25.0)), ("rot_y", fl(-15.0)), ("perspective", fl(50.0))]), 5e-4),
+        ("rotate_3d (hide_back)", effect("rotate_3d", &[("rot_y", fl(180.0)), ("hide_back", ParamValue::Bool(true))]), EXACT),
+        ("spacer (radius + fill)", effect("spacer", &[("left", fl(4.0)), ("radius", fl(4.0)), ("fill", ParamValue::Bool(true))]), 5e-4),
+        ("strobe (active)", effect("strobe", &[("period", fl(1.0)), ("duration", fl(0.5)), ("blend", fl(40.0))]), 2e-4),
+        ("logo_cutout", effect("logo_cutout", &[("background", ParamValue::Choice(0)), ("unmultiply", ParamValue::Bool(true))]), 1e-3),
+        ("ramp (radial)", effect("ramp", &[("shape", ParamValue::Choice(1)), ("blend", fl(25.0))]), 2e-4),
+        ("four_color_gradient", effect("four_color_gradient", &[("blend", fl(120.0)), ("opacity", fl(80.0))]), 2e-4),
+        ("gradient (diamond + scatter)", effect("gradient", &[("shape", ParamValue::Choice(3)), ("scatter", fl(35.0)), ("blend", fl(30.0))]), 2e-4),
+        (
+            "turbulent_displace (bulge + pin)",
+            effect("turbulent_displace", &[("displacement", ParamValue::Choice(1)), ("amount", fl(25.0)), ("pinning", ParamValue::Choice(1))]),
+            5e-4,
+        ),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_minifying_resamples_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64u32, 48u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let checker = if ((x / 3) + (y / 3)) % 2 == 0 { 0.85 } else { 0.15 };
+            px.extend_from_slice(&[u * checker, v * checker, 0.4, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("spacer (minified 1 mip)", effect("spacer", &[("left", fl(20.0)), ("radius", fl(3.0)), ("fill", ParamValue::Bool(true))]), 5e-4),
+        ("spacer (minified 2 mips)", effect("spacer", &[("left", fl(26.0)), ("fill", ParamValue::Bool(false))]), 5e-4),
+        ("transform (minified 0.22x)", effect("transform", &[("scale_height", fl(22.0)), ("rotation", fl(12.0))]), 5e-4),
+        (
+            "transform motion blur (minified)",
+            effect(
+                "transform",
+                &[("scale_height", fl(35.0)), ("rotation", fl(18.0)), ("shutter_override", ParamValue::Bool(true)), ("shutter_angle", fl(180.0))],
+            ),
+            5e-4,
+        ),
+        ("camera_shake motion blur (minified)", effect("camera_shake", &[("zoom", fl(-70.0)), ("motion_blur", fl(80.0)), ("amount", fl(4.0))]), 5e-4),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_stage2_and_stage3_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (40u32, 30u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let dot = if (x as i32 - 20).abs() < 6 && (y as i32 - 15).abs() < 5 { 1.0 } else { 0.0 };
+            let noise = (((x * 37 + y * 17) % 13) as f32 / 12.0) * 0.6;
+            let a = if (x as i32 - 16).abs() < 7 && (y as i32 - 13).abs() < 6 { 0.9 } else { 0.25 * dot };
+            px.extend_from_slice(&[(u * 0.5 + noise * 0.5) * a, (v * 0.6 + dot * 0.4) * a, 0.3 * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("reduce_interlace_flicker", effect("reduce_interlace_flicker", &[("softness", fl(2.5))]), 3e-4),
+        (
+            "channel_blur (RGBA repeat)",
+            effect("channel_blur", &[("red", fl(6.0)), ("green", fl(2.0)), ("blue", fl(10.0)), ("alpha", fl(4.0)), ("repeat_edge", ParamValue::Bool(true))]),
+            5e-4,
+        ),
+        ("channel_blur (horiz only)", effect("channel_blur", &[("red", fl(8.0)), ("dimensions", ParamValue::Choice(1))]), 5e-4),
+        (
+            "focus_blur (radial + show)",
+            effect("focus_blur", &[("amount", fl(12.0)), ("size", fl(8.0)), ("feather", fl(10.0)), ("show", ParamValue::Bool(true))]),
+            5e-4,
+        ),
+        (
+            "focus_blur (linear)",
+            effect("focus_blur", &[("amount", fl(10.0)), ("shape", ParamValue::Choice(1)), ("angle", fl(30.0)), ("size", fl(4.0)), ("feather", fl(8.0))]),
+            5e-4,
+        ),
+        ("median (r=1)", effect("median", &[("radius", fl(1.0))]), 2e-4),
+        ("median (r=3)", effect("median", &[("radius", fl(3.0))]), 2e-4),
+        ("long_shadow (fade)", effect("long_shadow", &[("angle", fl(135.0)), ("length", fl(18.0)), ("opacity", fl(70.0))]), 5e-4),
+        (
+            "long_shadow (only, no fade)",
+            effect("long_shadow", &[("angle", fl(45.0)), ("length", fl(25.0)), ("fade", ParamValue::Bool(false)), ("only", ParamValue::Bool(true))]),
+            5e-4,
+        ),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+
+    // median r > 6 falls back to CPU
+    assert!(FxOp::eval(&effect("median", &[("radius", fl(7.0))]), &ctx, w as usize, h as usize).is_none());
+}
+
+#[test]
+fn gpu_stage4_lights_and_glows_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (40u32, 30u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let hot = if (x as i32 - 20).abs() < 4 && (y as i32 - 15).abs() < 4 { 1.0 } else { 0.0 };
+            let a = if (x as i32 - 18).abs() < 9 && (y as i32 - 15).abs() < 8 { 0.9 } else { 0.3 };
+            px.extend_from_slice(&[(u * 0.4 + hot * 0.6) * a, (v * 0.5 + hot * 0.5) * a, (0.3 + hot * 0.7) * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::from_seconds_f64(1.2), 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("light_leaks (screen)", effect("light_leaks", &[("intensity", fl(60.0)), ("mode", ParamValue::Choice(0))]), 5e-4),
+        ("light_leaks (overlay)", effect("light_leaks", &[("intensity", fl(60.0)), ("mode", ParamValue::Choice(2))]), 5e-4),
+        (
+            "lighting_effects",
+            effect(
+                "lighting_effects",
+                &[
+                    ("l1_type", ParamValue::Choice(3)),
+                    ("l1_intensity", fl(25.0)),
+                    ("l2_type", ParamValue::Choice(2)),
+                    ("l2_intensity", fl(15.0)),
+                    ("gloss", fl(40.0)),
+                    ("bump_height", fl(20.0)),
+                ],
+            ),
+            1e-3,
+        ),
+        (
+            "alpha_glow (fade + end)",
+            effect("alpha_glow", &[("glow", fl(8.0)), ("use_end", ParamValue::Bool(true)), ("fade_out", ParamValue::Bool(true))]),
+            5e-4,
+        ),
+        (
+            "wonder_glow (screen)",
+            effect("wonder_glow", &[("radius", fl(12.0)), ("threshold", fl(35.0)), ("intensity", fl(80.0)), ("mode", ParamValue::Choice(1))]),
+            5e-4,
+        ),
+        ("echo_glow", effect("echo_glow", &[("echoes", fl(4.0)), ("radius", fl(6.0)), ("threshold", fl(40.0)), ("intensity", fl(70.0))]), 5e-4),
+        (
+            "edge_glow (width + only)",
+            effect("edge_glow", &[("threshold", fl(15.0)), ("width", fl(3.0)), ("radius", fl(6.0)), ("only", ParamValue::Bool(true))]),
+            5e-4,
+        ),
+        ("glint", effect("glint", &[("rays", ParamValue::Choice(1)), ("length", fl(14.0)), ("threshold", fl(35.0)), ("colorize", fl(50.0))]), 5e-4),
+        ("volumetric_rays", effect("volumetric_rays", &[("threshold", fl(35.0)), ("length", fl(50.0)), ("intensity", fl(80.0))]), 5e-4),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_stage5_track_matte_matches_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    let mut matte_texels = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u, v, 0.5, 1.0]);
+            let ma = if x < w / 2 { (u * 1.8).clamp(0.0, 1.0) } else { 0.85 };
+            matte_texels.push([u * ma, v * ma, (1.0 - u) * ma, ma]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let aux = filmcraft_render::gpufx::AuxRgbaImage { w, h, texels: Arc::new(matte_texels) };
+
+    let cases: Vec<(&str, FxOp, f32)> = vec![
+        ("track_matte (alpha)", FxOp::TrackMatte { matte: Some(aux.clone()), m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], use_luma: false, reverse: false }, 2e-4),
+        ("track_matte (luma reverse)", FxOp::TrackMatte { matte: Some(aux.clone()), m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], use_luma: true, reverse: true }, 2e-4),
+        ("track_matte (transformed)", FxOp::TrackMatte { matte: Some(aux), m: [0.8, 0.1, -0.1, 0.8, 4.0, 2.0], use_luma: false, reverse: false }, 2e-4),
+        ("track_matte (none)", FxOp::TrackMatte { matte: None, m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], use_luma: false, reverse: false }, 2e-4),
+    ];
+
+    for (label, op, tol) in cases {
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        op.apply(&mut cpu);
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_phase1d_lote1_color_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let a = (0.4 + 0.6 * u).min(1.0);
+            px.extend_from_slice(&[u * a, v * a, (1.0 - u) * 0.8 * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("bc modern", effect("ec.color.brightnesscontrast", &[("brightness", fl(35.0)), ("contrast", fl(40.0))]), 5e-4),
+        ("bc legacy", effect("ec.color.brightnesscontrast", &[("brightness", fl(-20.0)), ("contrast", fl(30.0)), ("useLegacy", ParamValue::Bool(true))]), 5e-4),
+        ("tritone", effect("ec.color.tritone", &[("blend", fl(25.0))]), 5e-4),
+        ("blackwhite + tint", effect("ec.color.blackwhite", &[("reds", fl(80.0)), ("tint", ParamValue::Bool(true))]), 5e-4),
+        ("vibrance", effect("ec.color.vibrance", &[("vibrance", fl(60.0)), ("saturation", fl(20.0))]), 5e-4),
+        ("exposure linear", effect("ec.color.exposure", &[("master/exposure", fl(0.75)), ("master/offset", fl(0.02)), ("master/gamma", fl(1.3))]), 5e-4),
+        (
+            "exposure individual bypass",
+            effect(
+                "ec.color.exposure",
+                &[
+                    ("channels", ParamValue::Choice(1)),
+                    ("red/redExposure", fl(0.5)),
+                    ("blue/blueGamma", fl(0.8)),
+                    ("bypassLinearLight", ParamValue::Bool(true)),
+                ],
+            ),
+            5e-4,
+        ),
+        ("huesat master+range", effect("ec.color.huesaturation", &[("hue", fl(20.0)), ("redsHue", fl(-35.0)), ("bluesSaturation", fl(40.0))]), 5e-4),
+        ("huesat colorize", effect("ec.color.huesaturation", &[("colorize", ParamValue::Bool(true)), ("colorizeHue", fl(140.0))]), 5e-4),
+        (
+            "curves",
+            {
+                let mut e = find_effect("ec.color.curves").unwrap().instance();
+                for (k, v) in [("rgb", "0,0 0.5,0.75 1,1"), ("red", "0,0.1 1,0.9")] {
+                    e.params.insert(k.to_string(), filmcraft_project::Param::new(ParamValue::Text(v.into())));
+                }
+                e
+            },
+            1e-3,
+        ),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        assert!(filmcraft_render::effectcraft_bridge::apply(&mut cpu, &e, &ctx), "{label}: bridge returned false");
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_phase1d_lote2_keying_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let inside = (x as i32 - 16).abs() < 7 && (y as i32 - 12).abs() < 6;
+            let a = if inside { 1.0 } else { 0.2 };
+            let r = if inside { u * 0.6 + 0.2 } else { 0.05 };
+            let g = if inside { 0.85 } else { 0.05 };
+            let b = if inside { v * 0.5 + 0.1 } else { 0.05 };
+            px.extend_from_slice(&[r * a, g * a, b * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("unmult black", effect("ec.key.unmult", &[("blackLevel", fl(10.0)), ("softness", fl(80.0))]), 5e-4),
+        ("unmult white", effect("ec.key.unmult", &[("backgroundColor", ParamValue::Choice(1)), ("whiteLevel", fl(90.0))]), 5e-4),
+        ("spill faster", effect("ec.key.spill", &[("colorToSuppress", col(0.0, 1.0, 0.0)), ("suppression", fl(80.0))]), 5e-4),
+        (
+            "spill better",
+            effect("ec.key.spill", &[("colorToSuppress", col(0.1, 0.9, 0.2)), ("colorAccuracy", ParamValue::Choice(1)), ("suppression", fl(90.0))]),
+            5e-4,
+        ),
+        ("adv spill standard", effect("ec.key.advancedspill", &[("suppression", fl(100.0))]), 5e-4),
+        (
+            "adv spill ultra",
+            effect(
+                "ec.key.advancedspill",
+                &[("method", ParamValue::Choice(1)), ("ultraSettings/desaturate", fl(35.0)), ("ultraSettings/spillColorCorrection", fl(25.0))],
+            ),
+            5e-4,
+        ),
+        ("simplechoker erode", effect("ec.matte.simplechoker", &[("chokeMatte", fl(2.5))]), 5e-4),
+        ("simplechoker dilate + matte", effect("ec.matte.simplechoker", &[("chokeMatte", fl(-1.5)), ("view", ParamValue::Choice(1))]), 5e-4),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        assert!(filmcraft_render::effectcraft_bridge::apply(&mut cpu, &e, &ctx), "{label}: bridge returned false");
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_phase1d_lote3_blur_stylize_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let inside = (x as i32 - 16).abs() < 7 && (y as i32 - 12).abs() < 5;
+            let a = if inside { 1.0 } else { 0.35 };
+            px.extend_from_slice(&[u * a, v * a, (1.0 - u) * 0.6 * a, a]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("fill", effect("ec.generate.fill", &[("color", col(0.2, 0.7, 0.9)), ("opacity", fl(75.0))]), 5e-4),
+        ("fill invert", effect("ec.generate.fill", &[("invert", ParamValue::Bool(true)), ("opacity", fl(50.0))]), 5e-4),
+        ("ccvignette", effect("ec.stylize.ccvignette", &[("amount", fl(65.0)), ("pinHighlights", fl(25.0))]), 5e-4),
+        (
+            "motiontile mirror",
+            effect("ec.stylize.motiontile", &[("tileWidth", fl(50.0)), ("tileHeight", fl(50.0)), ("mirrorEdges", ParamValue::Bool(true))]),
+            2e-3,
+        ),
+        (
+            "dropshadow",
+            effect("ec.perspective.dropshadow", &[("distance", fl(4.0)), ("softness", fl(0.0)), ("opacity", fl(60.0)), ("shadowOnly", ParamValue::Bool(true))]),
+            1e-3,
+        ),
+        ("ccradialfast standard", effect("ec.blur.ccradialfast", &[("amount", fl(50.0))]), 5e-3),
+        ("ccradialfast brightest", effect("ec.blur.ccradialfast", &[("amount", fl(40.0)), ("zoom", ParamValue::Choice(1))]), 5e-3),
+        ("radial blur spin", effect("ec.blur.radial", &[("amount", fl(25.0)), ("type", ParamValue::Choice(0))]), 8e-3),
+        ("radial blur zoom", effect("ec.blur.radial", &[("amount", fl(30.0)), ("type", ParamValue::Choice(1))]), 8e-3),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        assert!(filmcraft_render::effectcraft_bridge::apply(&mut cpu, &e, &ctx), "{label}: bridge returned false");
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_phase1d_lote4_keylight_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    // Green screen with red foreground square and semi-transparent edge strip.
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let srgb = if (8..18).contains(&x) && (6..18).contains(&y) {
+                [0.8, 0.2, 0.1, 1.0]
+            } else if (18..22).contains(&x) && (6..18).contains(&y) {
+                [0.4, 0.6, 0.05, 1.0]
+            } else {
+                [0.1, 0.9, 0.1, 1.0]
+            };
+            let lin = [
+                filmcraft_color::to_linear(srgb[0], filmcraft_color::Transfer::Srgb),
+                filmcraft_color::to_linear(srgb[1], filmcraft_color::Transfer::Srgb),
+                filmcraft_color::to_linear(srgb[2], filmcraft_color::Transfer::Srgb),
+            ];
+            px.extend_from_slice(&[lin[0], lin[1], lin[2], srgb[3]]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+    let green = col(0.1, 0.9, 0.1);
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("keylight default", effect("ec.keying.keylight", &[("screenColour", green.clone())]), 1e-3),
+        (
+            "keylight clip+soft",
+            effect(
+                "ec.keying.keylight",
+                &[
+                    ("screenColour", green.clone()),
+                    ("screenMatte/clipBlack", fl(10.0)),
+                    ("screenMatte/clipWhite", fl(85.0)),
+                    ("screenMatte/screenSoftness", fl(4.0)),
+                ],
+            ),
+            1e-3,
+        ),
+        ("keylight shrink", effect("ec.keying.keylight", &[("screenColour", green.clone()), ("screenMatte/screenShrinkGrow", fl(-1.5))]), 1e-3),
+        ("keylight matte view", effect("ec.keying.keylight", &[("screenColour", green.clone()), ("view", ParamValue::Choice(4))]), 1e-3),
+        ("keylight status view", effect("ec.keying.keylight", &[("screenColour", green.clone()), ("view", ParamValue::Choice(8))]), 1e-3),
+        (
+            "keylight fg cc",
+            effect(
+                "ec.keying.keylight",
+                &[
+                    ("screenColour", green),
+                    ("foregroundColourCorrection/enableColourCorrection", ParamValue::Bool(true)),
+                    ("foregroundColourCorrection/saturation", fl(130.0)),
+                    ("foregroundColourCorrection/colourSuppression", ParamValue::Choice(1)),
+                    ("foregroundColourCorrection/suppressionAmount", fl(50.0)),
+                ],
+            ),
+            1e-3,
+        ),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        assert!(filmcraft_render::effectcraft_bridge::apply(&mut cpu, &e, &ctx), "{label}: bridge returned false");
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
+    }
+}
+
+#[test]
+fn gpu_phase1d_lote5_noise_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 24u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            px.extend_from_slice(&[u * 0.6 + 0.1, v * 0.5 + 0.1, 0.3, 1.0]);
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let ctx = cx(Tick::ZERO, 1.0);
+    let cases: Vec<(&str, EffectInstance, f32)> = vec![
+        ("fractal default", effect("ec.noise.fractal", &[]), 1e-3),
+        (
+            "fractal turb spline",
+            effect(
+                "ec.noise.fractal",
+                &[
+                    ("fractalType", ParamValue::Choice(1)),
+                    ("noiseType", ParamValue::Choice(3)),
+                    ("blendingMode", ParamValue::Choice(0)),
+                    ("complexity", fl(4.0)),
+                ],
+            ),
+            1e-3,
+        ),
+        (
+            "fractal dynamic screen",
+            effect(
+                "ec.noise.fractal",
+                &[("fractalType", ParamValue::Choice(5)), ("blendingMode", ParamValue::Choice(4)), ("opacity", fl(70.0)), ("transform/scale", fl(60.0))],
+            ),
+            1e-3,
+        ),
+        ("addgrain final", effect("ec.noise.addgrain", &[("viewingMode", ParamValue::Choice(2))]), 1e-3),
+        (
+            "addgrain mono overlay",
+            effect(
+                "ec.noise.addgrain",
+                &[
+                    ("viewingMode", ParamValue::Choice(2)),
+                    ("color/monochromatic", ParamValue::Bool(true)),
+                    ("application/blendingMode", ParamValue::Choice(4)),
+                    ("tweaking/intensity", fl(1.5)),
+                ],
+            ),
+            1e-3,
+        ),
+        ("addgrain matte", effect("ec.noise.addgrain", &[("viewingMode", ParamValue::Choice(1))]), 1e-3),
+    ];
+
+    for (label, e, tol) in cases {
+        let op = FxOp::eval(&e, &ctx, w as usize, h as usize).unwrap_or_else(|| panic!("{label}: eval returned None"));
+        assert!(op.gpu_ok(), "{label}: not gpu_ok");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        assert!(filmcraft_render::effectcraft_bridge::apply(&mut cpu, &e, &ctx), "{label}: bridge returned false");
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, gpu) = c.effect_image(&frame, &fx).unwrap_or_else(|| panic!("{label}: gpu returned None"));
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst <= tol && flips <= FLIPS, "{label}: worst={worst:.2e}, flips={flips:.4}");
     }
 }

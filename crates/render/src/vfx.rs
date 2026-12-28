@@ -14,7 +14,7 @@
 mod blur;
 pub(crate) use blur::bokeh;
 pub use blur::{KERNEL_REACH, bokeh_kernel};
-mod color;
+pub(crate) mod color;
 pub(crate) use color::cdl;
 pub(crate) mod distort;
 mod immersive;

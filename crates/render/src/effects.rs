@@ -101,7 +101,7 @@ const MEDIAN_MAX_RADIUS: f32 = 100.0;
 /// converts to the working image (no cap at 4 working pixels: that made Radius > 4 look the same
 /// at full resolution). It stays within the parameter's range whatever a project file says, since
 /// the filter costs radius² per pixel, and within the image.
-fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
+pub(crate) fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
     let scale = if px_scale.is_finite() { px_scale.max(0.0) } else { 1.0 };
     let r = radius * scale;
     if !(r.is_finite() && r > 0.0) {
@@ -989,7 +989,7 @@ pub fn gaussian(img: &mut Image, sigma_x: f32, sigma_y: f32, repeat_edge: bool) 
 }
 
 /// The box radii [`gaussian`] runs on a `w`×`h` image, per axis (empty: that axis is untouched).
-pub(crate) fn gaussian_boxes(w: usize, h: usize, sigma_x: f32, sigma_y: f32) -> (Vec<u32>, Vec<u32>) {
+pub fn gaussian_boxes(w: usize, h: usize, sigma_x: f32, sigma_y: f32) -> (Vec<u32>, Vec<u32>) {
     // beyond a few image sizes every radius gives the same (flat) result; cap to keep box sizes sane
     let sigma_x = if sigma_x.is_finite() { sigma_x.min(w.max(8) as f32 * 2.0) } else { 0.0 };
     let sigma_y = if sigma_y.is_finite() { sigma_y.min(h.max(8) as f32 * 2.0) } else { 0.0 };

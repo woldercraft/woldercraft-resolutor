@@ -1599,6 +1599,12 @@ impl GpuCompositor {
             self.cpu_transitions += 1;
             return cpu(self);
         }
+        if steps.iter().any(|s| matches!(s, PlanStep::Transition { effect, .. } if matches!(effect.effect.as_str(), "blur_dissolve" | "glow")))
+            && (self.fx.is_none() || width.max(height) > self.device.limits().max_texture_dimension_2d as usize)
+        {
+            self.cpu_transitions += 1;
+            return cpu(self);
+        }
         // plan_frame makes Adjust steps only for this device's caps, so the monitor and the export
         // never get here; a plan made for another device still gets the right picture
         if steps.iter().any(|s| matches!(s, PlanStep::Adjust { .. })) && !self.caps().adjusts(width, height) {
@@ -1636,7 +1642,53 @@ impl GpuCompositor {
                         views[index] = view;
                     }
                     self.queue.submit([enc.finish()]);
-                    self.transition.draw((&self.device, &self.queue), &canvas, [&views[0], &views[1]], dims, effect, *progress, *scale);
+                    if effect.effect == "blur_dissolve" {
+                        let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+                        let sc = if scale.is_finite() && *scale > 0.0 { *scale } else { 1.0 };
+                        let sigma = (effect.f64_at("blur", filmcraft_time::Tick::ZERO) as f32).max(0.0) * sc * 0.5;
+                        let smooth = |e0: f32, e1: f32, x: f32| {
+                            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                            t * t * (3.0 - 2.0 * t)
+                        };
+                        let k = smooth(0.25, 0.75, p);
+                        let sa = sigma * smooth(0.0, 0.6, p);
+                        let sb = sigma * (1.0 - smooth(0.4, 1.0, p));
+                        if sa > 0.3
+                            && k < 1.0
+                            && let Some(blurred) = self.blur_accum_view(&views[0], dims, sa)
+                        {
+                            views[0] = blurred;
+                        }
+                        if sb > 0.3
+                            && k > 0.0
+                            && let Some(blurred) = self.blur_accum_view(&views[1], dims, sb)
+                        {
+                            views[1] = blurred;
+                        }
+                        self.transition.draw((&self.device, &self.queue), &canvas, [&views[0], &views[1]], dims, effect, *progress, *scale);
+                    } else if effect.effect == "glow" {
+                        let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+                        let sc = if scale.is_finite() && *scale > 0.0 { *scale } else { 1.0 };
+                        let t = ((p - 0.3) / 0.4).clamp(0.0, 1.0);
+                        let k = t * t * (3.0 - 2.0 * t);
+                        let r = (effect.f64_at("radius", filmcraft_time::Tick::ZERO) as f32).max(1.0) * sc;
+                        let base_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("tx-glow-base"),
+                            size: wgpu::Extent3d { width: dims.0, height: dims.1, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: ACCUM_FORMAT,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
+                        let base_view = base_tex.create_view(&Default::default());
+                        self.transition.draw_mix((&self.device, &self.queue), &base_view, [&views[0], &views[1]], dims, k);
+                        let blur_view = self.blur_accum_view(&base_view, dims, r * 0.5).unwrap_or_else(|| base_view.clone());
+                        self.transition.draw((&self.device, &self.queue), &canvas, [&base_view, &blur_view], dims, effect, *progress, *scale);
+                    } else {
+                        self.transition.draw((&self.device, &self.queue), &canvas, [&views[0], &views[1]], dims, effect, *progress, *scale);
+                    }
                     enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-steps") });
                     transitions += 1;
                 }
@@ -1676,6 +1728,78 @@ impl GpuCompositor {
             f.end_frame();
         }
         out
+    }
+
+    fn blur_accum_view(&mut self, src: &wgpu::TextureView, (w, h): (u32, u32), sigma: f32) -> Option<wgpu::TextureView> {
+        let (rx, ry) = filmcraft_render::effects::gaussian_boxes(w as usize, h as usize, sigma, sigma);
+        if rx.is_empty() && ry.is_empty() {
+            return Some(src.clone());
+        }
+        let rgba = SrcInfo {
+            kind: 1,
+            code_scale: 1.0,
+            code_levels: 1.0,
+            alpha: 0.0,
+            chroma: (w, h),
+            size: (w, h),
+            color: filmcraft_color::ColorInfo::SRGB_FULL,
+            input: None,
+        };
+        let identity = filmcraft_geom::Affine::IDENTITY;
+        let mut su = Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h));
+        su[26] = 1.0;
+        let sbuf = self.uniform_buffer(&su);
+        let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tx-blur-source"),
+            layout: &self.layer_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: sbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+            ],
+        });
+        let lfx = filmcraft_render::plan::LayerFx {
+            size: (w, h),
+            decimation: 1,
+            turns: 0,
+            ops: vec![filmcraft_render::gpufx::FxOp::Gaussian { rx, ry, repeat: true }],
+        };
+        let job = self.fx.as_mut()?.job(&self.device, &self.queue, &lfx, sbg, &self.dummy)?;
+        let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tx-blur-out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ACCUM_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h)));
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tx-blur-result"),
+            layout: &self.layer_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&job.result) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tx-blur") });
+        self.fx.as_ref()?.record(&mut enc, &job);
+        {
+            let mut pass = accum_pass(&mut enc, &out_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            pass.set_pipeline(&self.layer_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        Some(out_view)
     }
 
     /// What this device runs, for planning its frames ([`filmcraft_render::plan::plan_frame`]):

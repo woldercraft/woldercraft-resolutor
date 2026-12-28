@@ -383,11 +383,13 @@ impl Pipeline {
 
     /// Plan and decode media for frame `f` when supported by the registered GPU renderer.
     /// Calling this sequentially before parallel render passes eliminates work-stealing jitter
-    /// and decoder thrashing in GOP caches.
+    /// and decoder thrashing in GOP caches. Frames that require CPU rendering are pre-decoded
+    /// here and return `None` so `render_plans_batch` evaluates them in parallel across Rayon
+    /// workers.
     pub fn plan_frame(&self, f: i64, sources: &dyn SourceProvider) -> Option<filmcraft_render::plan::FramePlan> {
         let t = self.rate.tick_of(f);
-        let pool = self.renderer.as_ref().filter(|pool| !filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps))?;
-        if pool.supports_plan { Some(filmcraft_render::plan::plan_frame(&self.project, self.seq, t, self.opts, pool.caps, sources)) } else { None }
+        let pool = self.renderer.as_ref()?;
+        if pool.supports_plan { filmcraft_render::plan::try_plan_frame_gpu(&self.project, self.seq, t, self.opts, pool.caps, sources) } else { None }
     }
 
     /// Render frame `f` using a pre-planned frame (if available) or by planning on demand.

@@ -2737,6 +2737,23 @@ fn build() -> Vec<CommandSpec> {
                 crate::sequence_tools::remove_silence(s, &p)
             }
         ),
+        cmd!(
+            "clip.matchAudioSample",
+            "Match Audio Sample…",
+            ["Clip", "Audio Options"],
+            None,
+            r#"{"samples":[obj]?,"paths":[str]?,"sampleClips":[id]?,"clips":[id]?,"similarity":f?,"prePad":n?,"postPad":n?,"action":str?,"tracks":str?}"#,
+            has_selection,
+            |s, p| {
+                let mut p = p.clone();
+                let whole_seq = p.get("allSequence").and_then(Value::as_bool).unwrap_or(false);
+                if !whole_seq && (p.get("clips").is_none() || p["clips"].as_array().is_some_and(|a| a.is_empty())) {
+                    let sel: Vec<u64> = s.state.selection.iter().map(|c| c.0).collect();
+                    p["clips"] = serde_json::json!(sel);
+                }
+                crate::sample_match::match_audio_sample(s, &p)
+            }
+        ),
         query!("clip.audioPeak", "Audio Clip Peak Amplitude", r#"{"clips":[id]?}"#, |s, p| crate::mixer::audio_peak(s, p)),
         cmd!("clip.frameHold", "Add Frame Hold", ["Clip", "Video Options"], None, r#"{"clips":[id]?,"time":ticks?}"#, has_seq, |s, p| {
             crate::clip_ops::add_frame_hold(s, p)

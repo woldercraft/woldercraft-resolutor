@@ -3678,6 +3678,22 @@
 	Entire sequence	Toda la secuencia
 	{count} silences detected ({sec}s)	{count} silencios detectados ({sec}s)
 	Detecting silences…	Detectando silencios…
+	Match Audio Sample…	Coincidir muestra de audio…
+	Match Audio Sample	Coincidir muestra de audio
+	Audio Samples:	Muestras de audio:
+	Add Files…	Añadir archivos…
+	Add Selected Clips	Añadir clips seleccionados
+	Add audio files or select clips on the timeline to match.	Añade archivos de audio o selecciona clips en la línea de tiempo para buscar coincidencias.
+	Cut & Group	Recortar y agrupar
+	Video + Audio	Vídeo + Audio
+	Affected tracks:	Pistas afectadas:
+	Analyze:	Analizar:
+	Selected clips	Clips seleccionados
+	Similarity:	Similitud:
+	Pre-pad:	Margen previo:
+	Post-pad:	Margen posterior:
+	{count} matches detected ({sec}s)	{count} coincidencias detectadas ({sec}s)
+	Detecting matches…	Detectando coincidencias…
 	Fast Selection Mode (High Performance)	Modo de selección rápida (alto rendimiento)
 	Fast Selection Mode active ({count} clips)	Modo de selección rápida activo ({count} clips)
 	Fast Selection Mode active	Modo de selección rápida activo

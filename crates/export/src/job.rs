@@ -162,8 +162,10 @@ fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider,
         rayon::in_place_scope(|s| {
             s.spawn(|_| {
                 let _ = filmcraft_media::pending::take();
-                const MICRO_CHUNK: usize = 4;
-                let mut chunk = Vec::with_capacity(MICRO_CHUNK);
+                const GPU_MICRO_CHUNK: usize = 4;
+                let cpu_chunk = rayon::current_num_threads().clamp(8, 16);
+                let mut chunk = Vec::with_capacity(cpu_chunk);
+                let mut has_cpu_fallback = false;
                 for i in 0..count {
                     let fi = f + i as i64;
                     let plan = pipe.plan_frame(fi, sources);
@@ -171,9 +173,12 @@ fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider,
                         pending.store(true, Ordering::Relaxed);
                         break;
                     }
+                    has_cpu_fallback |= plan.is_none();
                     chunk.push((fi, plan));
-                    if chunk.len() == MICRO_CHUNK {
-                        let send_chunk = std::mem::replace(&mut chunk, Vec::with_capacity(MICRO_CHUNK));
+                    let limit = if has_cpu_fallback { cpu_chunk } else { GPU_MICRO_CHUNK };
+                    if chunk.len() >= limit {
+                        has_cpu_fallback = false;
+                        let send_chunk = std::mem::replace(&mut chunk, Vec::with_capacity(cpu_chunk));
                         if tx.send(send_chunk).is_err() {
                             break;
                         }

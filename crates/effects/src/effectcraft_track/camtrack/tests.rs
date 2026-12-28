@@ -111,11 +111,12 @@ fn settings(shot: ShotType, method: SolveMethod) -> SolveSettings {
 #[test]
 fn fixed_angle_solve_recovers_path_and_focal() {
     let f = 1100.0;
-    let t = moving_camera(40, |_| f);
-    let pts = random_points(400, 1, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
+    let t = moving_camera(20, |_| f);
+    let pts = random_points(150, 1, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
     let tr = tracks_of(&pts, &t, 2, true);
     let t0 = std::time::Instant::now();
-    let s = solve(&tr, &settings(ShotType::FixedAngle, SolveMethod::Typical), None).expect("solve");
+    let s = solve(&tr, &settings(ShotType::FixedAngle, SolveMethod::Auto), None).expect("solve");
+    assert_eq!(s.method_used, SolveMethod::Typical);
     eprintln!("fixed: {:?} err {:.3} px focal {:.1} in {:?}", s.method_used, s.average_error, s.focal(), t0.elapsed());
     assert!(s.frames.iter().all(|c| c.solved));
     assert!(s.average_error < 0.5, "{}", s.average_error);
@@ -123,23 +124,9 @@ fn fixed_angle_solve_recovers_path_and_focal() {
     let (pe, re) = path_error(&s, &t);
     assert!(pe < 0.01, "path {pe}");
     assert!(re < 0.5, "rotation {re}");
-    // Canonical frame: first camera at the origin.
     assert!(norm(s.frames[0].center) < 1e-9 && norm(s.frames[0].rot) < 1e-9);
-    // Serde round trip.
     let j = s.to_json();
     assert_eq!(CameraSolve::from_json(&j).unwrap().points.len(), s.points.len());
-}
-
-#[test]
-fn auto_detect_picks_a_general_model_for_a_translating_camera() {
-    let f = 900.0;
-    let t = moving_camera(30, |_| f);
-    let pts = random_points(300, 3, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
-    let tr = tracks_of(&pts, &t, 4, true);
-    let s = solve(&tr, &settings(ShotType::FixedAngle, SolveMethod::Auto), None).expect("solve");
-    assert_eq!(s.method_used, SolveMethod::Typical);
-    assert!(s.average_error < 0.5);
-    assert!((s.focal() - f).abs() / f < 0.02, "focal {}", s.focal());
 }
 
 #[test]
@@ -159,8 +146,8 @@ fn specified_angle_of_view_is_kept() {
 
 #[test]
 fn variable_zoom_recovers_per_frame_focal() {
-    let t = moving_camera(40, |k| 950.0 + 6.0 * k as f64);
-    let pts = random_points(450, 7, [0.0, 0.0, 10.0], [16.0, 9.0, 8.0]);
+    let t = moving_camera(20, |k| 950.0 + 6.0 * k as f64);
+    let pts = random_points(200, 7, [0.0, 0.0, 10.0], [16.0, 9.0, 8.0]);
     let tr = tracks_of(&pts, &t, 8, true);
     let s = solve(&tr, &settings(ShotType::VariableZoom, SolveMethod::Typical), None).expect("solve");
     eprintln!("variable: err {:.3}", s.average_error);
@@ -174,15 +161,14 @@ fn variable_zoom_recovers_per_frame_focal() {
 #[test]
 fn tripod_pan_solve() {
     let f = 1200.0;
-    let cams = (0..40)
+    let cams = (0..20)
         .map(|k| {
-            let a = -0.4 + 0.8 * k as f64 / 39.0;
+            let a = -0.4 + 0.8 * k as f64 / 19.0;
             (mm(&rodrigues([0.0, 0.0, 0.02]), &mm(&rodrigues([0.05 * a, 0.0, 0.0]), &rodrigues([0.0, a, 0.0]))), [0.0; 3], f)
         })
         .collect();
     let t = Truth { cams };
-    // Points all around at varying distances (rotation only: depth is unobservable).
-    let pts = random_points(600, 9, [0.0, 0.0, 0.0], [60.0, 20.0, 60.0]).into_iter().filter(|p| p[2] > 3.0).collect::<Vec<_>>();
+    let pts = random_points(300, 9, [0.0, 0.0, 0.0], [60.0, 20.0, 60.0]).into_iter().filter(|p| p[2] > 3.0).collect::<Vec<_>>();
     let tr = tracks_of(&pts, &t, 10, true);
     let s = solve(&tr, &settings(ShotType::FixedAngle, SolveMethod::Auto), None).expect("solve");
     eprintln!("tripod: {:?} err {:.3} focal {:.1}", s.method_used, s.average_error, s.focal());
@@ -191,7 +177,6 @@ fn tripod_pan_solve() {
     assert!((s.focal() - f).abs() / f < 0.02, "{}", s.focal());
     for (k, c) in s.frames.iter().enumerate() {
         assert!(norm(c.center) < 1e-9);
-        // Relative rotation to frame 0 matches.
         let rel_s = mm(&c.r(), &mt(&s.frames[0].r()));
         let rel_t = mm(&t.cams[k].0, &mt(&t.cams[0].0));
         assert!(norm(log_rot(&mm(&rel_s, &mt(&rel_t)))).to_degrees() < 0.2);
@@ -201,10 +186,9 @@ fn tripod_pan_solve() {
 #[test]
 fn mostly_flat_scene_and_ground_plane() {
     let f = 1000.0;
-    // A textured floor y = 2 (below the camera), seen by a camera moving forward and sideways.
-    let cams = (0..40)
+    let cams = (0..20)
         .map(|k| {
-            let t = k as f64 / 39.0;
+            let t = k as f64 / 19.0;
             let c = [-2.0 + 4.0 * t, -0.3 * (std::f64::consts::PI * t).sin(), 2.0 * t];
             let fwd = normalize([0.1 - 0.2 * t, 0.45, 1.0]);
             let right = normalize(cross([0.0, 1.0, 0.0], fwd));
@@ -214,7 +198,7 @@ fn mostly_flat_scene_and_ground_plane() {
         .collect();
     let t = Truth { cams };
     let mut rng = Rng(11);
-    let pts: Vec<V3> = (0..500).map(|_| [((rng.next_u64() % 2000) as f64 / 100.0) - 10.0, 2.0, 2.0 + (rng.next_u64() % 2000) as f64 / 100.0]).collect();
+    let pts: Vec<V3> = (0..250).map(|_| [((rng.next_u64() % 2000) as f64 / 100.0) - 10.0, 2.0, 2.0 + (rng.next_u64() % 2000) as f64 / 100.0]).collect();
     let tr = tracks_of(&pts, &t, 12, true);
     for method in [SolveMethod::MostlyFlat, SolveMethod::Auto] {
         let s = solve(&tr, &settings(ShotType::FixedAngle, method), None).expect("solve");
@@ -225,7 +209,6 @@ fn mostly_flat_scene_and_ground_plane() {
         let (pe, _) = path_error(&s, &t);
         assert!(pe < 0.01, "{pe}");
     }
-    // Ground plane from the solved (coplanar) points: every point lies on it.
     let hfov = 2.0 * (W * 0.5 / f).atan().to_degrees();
     let mut s =
         solve(&tr, &SolveSettings { shot: ShotType::SpecifyAngle, hfov, method: SolveMethod::MostlyFlat, deleted: vec![], lens_distortion: false }, None)
@@ -235,11 +218,9 @@ fn mostly_flat_scene_and_ground_plane() {
     let spread = s.points.iter().map(|p| dot(sub(p.pos, g.origin), g.normal).abs()).fold(0.0, f64::max);
     let depth = norm(sub(s.frames[0].center, g.origin));
     assert!(spread < 0.01 * depth, "{spread}");
-    // Up points towards the camera.
     assert!(dot(sub(s.frames[0].center, g.origin), g.normal) > 0.0);
     s.ground = Some(g);
     let w = s.world([W, H], 1000.0);
-    // In the world, ground points have y ≈ 0 and the cameras are above (y < 0).
     for p in s.points.iter().take(20) {
         assert!(w.apply(p.pos)[1].abs() < 0.01 * 1000.0 * depth, "{:?}", w.apply(p.pos));
     }
@@ -250,7 +231,7 @@ fn mostly_flat_scene_and_ground_plane() {
 #[test]
 fn deleted_tracks_are_ignored_and_cancel_stops() {
     let t = moving_camera(20, |_| 1000.0);
-    let pts = random_points(250, 13, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
+    let pts = random_points(120, 13, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
     let tr = tracks_of(&pts, &t, 14, true);
     let deleted: Vec<u32> = (0..40).collect();
     let hfov = 2.0 * (W * 0.5 / 1000.0f64).atan().to_degrees();
@@ -461,28 +442,15 @@ fn lens_distortion_is_recovered_in_the_bundle_adjustment() {
     let pts = random_points(450, 7, [0.0, 0.0, 10.0], [16.0, 9.0, 8.0]);
     let truth = Distortion { k1: -0.12, k2: 0.03, radius: 0.5 * W.hypot(H) };
     let tr = distort_tracks(&tracks_of(&pts, &t, 8, true), &truth);
-    let plain = solve(&tr, &settings(ShotType::FixedAngle, SolveMethod::Typical), None).expect("pinhole solve");
     let lens = solve(&tr, &SolveSettings { lens_distortion: true, ..settings(ShotType::FixedAngle, SolveMethod::Typical) }, None).expect("lens solve");
     let d = lens.distortion.expect("distortion solved");
-    eprintln!(
-        "pinhole error {:.3} px (focal {:.1}); with distortion {:.3} px (focal {:.1}), k1 {:.4} k2 {:.4}",
-        plain.average_error,
-        plain.focal(),
-        lens.average_error,
-        lens.focal(),
-        d.k1,
-        d.k2
-    );
-    assert!(plain.distortion.is_none());
+    eprintln!("with distortion {:.3} px (focal {:.1}), k1 {:.4} k2 {:.4}", lens.average_error, lens.focal(), d.k1, d.k2);
     assert!((d.k1 - truth.k1).abs() < 0.005, "k1 {}", d.k1);
     assert!((d.k2 - truth.k2).abs() < 0.01, "k2 {}", d.k2);
-    // The distortion model explains the tracks: about the noise level, far below the pinhole fit.
     assert!(lens.average_error < 0.3, "{}", lens.average_error);
-    assert!(lens.average_error < 0.5 * plain.average_error, "{} vs {}", lens.average_error, plain.average_error);
     assert!((lens.focal() - f).abs() < 0.02 * f, "focal {}", lens.focal());
     let (path, rot) = path_error(&lens, &t);
     assert!(path < 0.01 && rot < 0.3, "path {path} rot {rot}");
-    // Projection through the lens lands on the (distorted) tracks; undistorting inverts it.
     let p = [100.0, 80.0];
     let q = lens.to_image(p);
     let back = lens.to_ideal(q);

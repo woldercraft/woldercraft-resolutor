@@ -2,7 +2,7 @@
   <img src="assets/app-icon/hicolor/256x256/apps/ai.storyteller.filmcraft.png" width="128" height="128" alt="Woldercraft Resolutor logo (WR)">
 </p>
 
-<h1 align="center">Woldercraft Resolutor</h1>
+<h1 align="center">Woldercraft Resolutor 2.0</h1>
 
 <p align="center">
   <b>Video editing, color grading, and VFX nodes; a pure-Rust non-linear video editor based on <a href="https://github.com/storytold/filmcraft">FilmCraft</a> (ArtCraft) and powered by EffectCraft VFX.</b>
@@ -14,6 +14,7 @@
 </p>
 
 <p align="center">
+  <img alt="Version: 2.0.0" src="https://img.shields.io/badge/version-2.0.0-8b5cf6?style=flat-square">
   <a href="#license-and-credits"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-8b5cf6?style=flat-square"></a>
   <img alt="Written in pure Rust" src="https://img.shields.io/badge/pure-Rust-6a3fd6?style=flat-square&logo=rust&logoColor=white">
   <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-8b5cf6?style=flat-square">
@@ -94,6 +95,15 @@
 - **Motion and opacity on every clip:** position, scale, rotation, anchor point and anti-flicker, plus 26 blend modes.
 - **Advanced keyframing:** linear, Bezier, auto and continuous Bezier, hold, ease in and ease out. Effect Controls shows a keyframe lane for every parameter under a time ruler with the playhead's handle, and each animated parameter opens into **value and velocity graphs** with draggable influence handles.
 - **A GPU compositor** built on wgpu (Metal, Vulkan, DirectX 12, WebGPU). It samples YUV straight from the decoder with footprint supersampling and blends in linear light. A CPU path renders the same frames, and the two are tested against each other.
+
+#### GPU Acceleration Progress
+
+| Category | GPU | Remaining (CPU) | Total | Progress |
+|---|---:|---:|---:|---:|
+| **Native Video Effects** *(excl. 3 intrinsics)* | 70 | 56 | 126 | **55.6%** |
+| **Video Transitions** | 18 | 77 | 95 | **18.9%** |
+| **EffectCraft (`ec.*`)** *(270 GPU-spec + 14 CPU-only)* | 12 | 272 | 284 | **4.2%** |
+| **Total Catalog** | **100** | **405** | **505** | **19.8%** |
 
 <br>
 

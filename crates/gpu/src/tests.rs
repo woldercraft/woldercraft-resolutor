@@ -882,6 +882,73 @@ fn gpu_wipe_and_slide_transitions_match_cpu() {
 }
 
 #[test]
+fn gpu_phase1c_top20_transitions_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter on this runner; skipping");
+        return;
+    };
+    let (w, h) = (96usize, 64usize);
+    let make_layer = |r: f32, g: f32, b: f32| {
+        let px = (0..w * h)
+            .flat_map(|i| {
+                let u = (i % w) as f32 / w as f32;
+                let v = (i / w) as f32 / h as f32;
+                let hi = if ((i % w) as i32 - 48).abs() < 8 && ((i / w) as i32 - 32).abs() < 8 { 0.4 } else { 0.0 };
+                [(r * (0.3 + 0.7 * u) + hi).min(1.0), (g * (0.3 + 0.7 * v) + hi).min(1.0), b, 1.0]
+            })
+            .collect();
+        PlanLayer::new(Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px)), Affine::IDENTITY, 1.0, Blend::Normal)
+    };
+    let a = make_layer(0.9, 0.2, 0.1);
+    let b = make_layer(0.1, 0.4, 0.95);
+    let ids = [
+        "film_dissolve",
+        "additive_dissolve",
+        "non_additive_dissolve",
+        "dip_to_color",
+        "venetian_blinds",
+        "checker_wipe",
+        "gradient_wipe",
+        "flip_over",
+        "split",
+        "center_split",
+        "band_slide",
+        "whip",
+        "glitch",
+        "flash",
+        "zoom_blur",
+        "directional_blur_transition",
+        "flare",
+        "light_leak",
+        "blur_dissolve",
+        "glow",
+    ];
+    for id in ids {
+        let e = filmcraft_project::find_effect(id).unwrap_or_else(|| panic!("missing transition {id}")).instance();
+        for progress in [0.25f32, 0.5, 0.75] {
+            let plan = FramePlan::Composite {
+                width: w,
+                height: h,
+                steps: vec![PlanStep::Transition { inputs: [vec![a.clone()], vec![b.clone()]], effect: e.clone(), progress, scale: 1.0 }],
+            };
+            let reference = execute_cpu(&plan);
+            let mut c = GpuCompositor::new(&dev, &q);
+            let (ew, eh, px) = c.render_export_prepared(&plan, Some(&prepare(&plan))).expect("export render");
+            assert_eq!((ew as usize, eh as usize), (w, h));
+            let worst = px.iter().zip(&reference.px).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let tol = match id {
+                "flip_over" => 0.26,
+                "glitch" => 0.08,
+                _ => 0.03,
+            };
+            assert!(worst < tol, "transition {id}@{progress}: max |GPU - CPU| {worst}");
+            assert_eq!(c.gpu_transitions, 1, "{id}@{progress} should run on GPU");
+            assert_eq!(c.cpu_transitions, 0, "{id}@{progress} should not fall back to CPU");
+        }
+    }
+}
+
+#[test]
 fn hdr_working_spaces_plan_and_composite_on_gpu() {
     use filmcraft_color::WorkingSpace;
     use filmcraft_project::{ItemKind, Label, Project, SequenceSettings, TrackKind};

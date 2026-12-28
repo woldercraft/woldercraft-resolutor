@@ -109,6 +109,64 @@ const OP_DAG_MERGE: u32 = 83;
 const OP_EC_GLOW_EXTRACT: u32 = 84;
 const OP_EC_GLOW_COMBINE: u32 = 85;
 const OP_EC_TURBULENT_DISPLACE: u32 = 86;
+const OP_MOTION_RESAMPLE: u32 = 87;
+const OP_RGB_SPLIT: u32 = 88;
+const OP_LENS_FLARE: u32 = 89;
+const OP_MAGNIFY: u32 = 90;
+const OP_ROUNDED_CROP: u32 = 91;
+const OP_CLONE: u32 = 92;
+const OP_LEVELS_FULL: u32 = 93;
+const OP_FASTBOX_MIX: u32 = 94;
+const OP_SPACER_FINISH: u32 = 95;
+const OP_STROBE: u32 = 96;
+const OP_LOGO_CUTOUT: u32 = 97;
+const OP_RAMP: u32 = 98;
+const OP_FOUR_COLOR_GRADIENT: u32 = 99;
+const OP_GRADIENT: u32 = 100;
+const OP_TURBULENT_DISPLACE: u32 = 101;
+const OP_ACCUM_WEIGHTED: u32 = 102;
+const OP_CHANNEL_COPY: u32 = 103;
+const OP_FOCUS_MIX: u32 = 104;
+const OP_FOCUS_SHOW: u32 = 105;
+const OP_MEDIAN: u32 = 106;
+const OP_LONG_SHADOW_INIT: u32 = 107;
+const OP_LONG_SHADOW_STEP: u32 = 108;
+const OP_LONG_SHADOW_MASK: u32 = 109;
+const OP_LONG_SHADOW_FINISH: u32 = 110;
+const OP_LIGHT_LEAKS: u32 = 111;
+const OP_LIGHTING_EFFECTS: u32 = 112;
+const OP_VFX_HIGHLIGHTS: u32 = 113;
+const OP_LIGHT_COMPOSITE: u32 = 114;
+const OP_SOBEL_EDGE: u32 = 115;
+const OP_EDGE_CLAMP: u32 = 116;
+const OP_EDGE_GLOW_FINISH: u32 = 117;
+const OP_ALPHA_EXTRACT: u32 = 118;
+const OP_ALPHA_GLOW_FINISH: u32 = 119;
+const OP_STREAK_STEP: u32 = 120;
+const OP_VOLUMETRIC_RAYS: u32 = 121;
+const OP_TRACK_MATTE: u32 = 122;
+const OP_EC_BRIGHTNESS_CONTRAST: u32 = 123;
+const OP_EC_TRITONE: u32 = 124;
+const OP_EC_BLACKWHITE: u32 = 125;
+const OP_EC_VIBRANCE: u32 = 126;
+const OP_EC_EXPOSURE: u32 = 127;
+const OP_EC_HUESAT: u32 = 128;
+const OP_EC_CURVES: u32 = 129;
+const OP_EC_UNMULT: u32 = 130;
+const OP_EC_SPILL: u32 = 131;
+const OP_EC_ADV_SPILL_EXCESS: u32 = 132;
+const OP_EC_ADV_SPILL: u32 = 133;
+const OP_EC_CHOKER_MORPH: u32 = 134;
+const OP_EC_CHOKER_APPLY: u32 = 135;
+const OP_EC_FILL: u32 = 136;
+const OP_EC_CC_VIGNETTE: u32 = 137;
+const OP_EC_MOTION_TILE: u32 = 138;
+const OP_EC_CC_RADIAL_FAST: u32 = 139;
+const OP_EC_RADIAL_BLUR: u32 = 140;
+const OP_EC_KEYLIGHT_MATTE: u32 = 141;
+const OP_EC_KEYLIGHT_APPLY: u32 = 142;
+const OP_EC_FRACTAL_NOISE: u32 = 143;
+const OP_EC_ADD_GRAIN: u32 = 144;
 
 type Target = (wgpu::Texture, wgpu::TextureView);
 
@@ -173,7 +231,7 @@ struct Step {
     run: bool,
     code: u32,
     i1: [u32; 4],
-    p: [f32; 28],
+    p: [f32; 32],
     /// Combine with the preserved original in `orig` (Unsharp Mask or HSL Secondary apply).
     combine: bool,
     /// Keeps `orig` untouched across intermediate passes (Unsharp blur or HSL key/denoise/blur).
@@ -185,6 +243,7 @@ struct Step {
     curves: Option<LumetriCurveTable>,
     warper: Option<ColorWarperTable>,
     samples_3d: Option<Arc<Vec<[f32; 4]>>>,
+    aux_image: Option<filmcraft_render::gpufx::AuxRgbaImage>,
     /// Save `dst` into `saved_key` after this pass.
     save_key: bool,
     /// Bind `saved_key` to `mask_tex` on this pass and release it afterwards.
@@ -204,7 +263,7 @@ struct Step {
 }
 
 fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
-    let mut q = [0.0; 28];
+    let mut q = [0.0; 32];
     for (d, s) in q.iter_mut().zip(p) {
         *d = *s;
     }
@@ -220,6 +279,7 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
         curves: None,
         warper: None,
         samples_3d: None,
+        aux_image: None,
         save_key: false,
         use_key: false,
         mask_save: false,
@@ -275,8 +335,835 @@ fn boxes(radii: &[u32], vertical: bool, repeat: bool, out: &mut Vec<Step>) {
     }
 }
 
+fn motion_resample_step(samples: &[filmcraft_render::gpufx::Resample; 5]) -> Step {
+    let mut p = [0.0f32; 32];
+    let mut mask = 0u32;
+    for (i, r) in samples.iter().enumerate() {
+        if let Some(m) = &r.inv {
+            mask |= 1u32 << i;
+            let base = i * 6;
+            p[base] = m.a as f32;
+            p[base + 1] = m.b as f32;
+            p[base + 2] = m.c as f32;
+            p[base + 3] = m.d as f32;
+            p[base + 4] = m.e as f32;
+            p[base + 5] = m.f as f32;
+        }
+    }
+    step(OP_MOTION_RESAMPLE, [mask, 0, 0, 0], &p)
+}
+
+fn motion_resample_chunk(samples: &[filmcraft_render::gpufx::Resample], ops: &[f32], mode: u32) -> Step {
+    let mut p = [0.0f32; 32];
+    let mut mask = 0u32;
+    for (i, (r, &op)) in samples.iter().zip(ops.iter()).enumerate() {
+        if let Some(m) = &r.inv {
+            mask |= 1u32 << i;
+            let base = i * 6;
+            p[base] = m.a as f32;
+            p[base + 1] = m.b as f32;
+            p[base + 2] = m.c as f32;
+            p[base + 3] = m.d as f32;
+            p[base + 4] = m.e as f32;
+            p[base + 5] = m.f as f32;
+            p[24 + i] = op;
+        }
+    }
+    step(OP_MOTION_RESAMPLE, [mask, mode, 0, 0], &p)
+}
+
+fn rgb_split_steps(radial: bool, p: [f32; 7], out: &mut Vec<Step>) {
+    if p[0].abs() >= 1e-3 {
+        out.push(step(OP_RGB_SPLIT, [radial as u32, 0, 0, 0], &p));
+    }
+}
+
+fn lens_flare_step(p0: [f32; 7], lens: u32, ghosts: u32, ghost_tr: &[[f32; 2]; 8]) -> Step {
+    let mut p = [0.0f32; 32];
+    p[..7].copy_from_slice(&p0);
+    for (i, &[t, r]) in ghost_tr.iter().enumerate() {
+        p[8 + i * 2] = t;
+        p[9 + i * 2] = r;
+    }
+    step(OP_LENS_FLARE, [lens, ghosts, 0, 0], &p)
+}
+
+fn clone_grid_steps(cols: u32, rows: u32, mirror: bool, p: [f32; 4], out: &mut Vec<Step>) {
+    if cols > 1 || rows > 1 {
+        out.push(step(OP_CLONE, [cols, rows, mirror as u32, 0], &p));
+    }
+}
+
 /// The passes of an op on a `w`×`h` working image (empty: no-op). Unsharp's blur passes come
 /// first, then the combine.
+fn fastbox_frac_steps(r: u32, frac: f32, it: usize, dims: u32, repeat: bool, out: &mut Vec<Step>) {
+    let rx1 = if dims == 2 { Vec::new() } else { vec![r + 1; it] };
+    let ry1 = if dims == 1 { Vec::new() } else { vec![r + 1; it] };
+    if r == 0 {
+        let start = out.len();
+        boxes(&rx1, false, repeat, out);
+        boxes(&ry1, true, repeat, out);
+        for s in &mut out[start..] {
+            s.preserve_orig = true;
+        }
+        let mut mix = step(OP_FASTBOX_MIX, [1, 0, 0, 0], &[frac]);
+        mix.combine = true;
+        out.push(mix);
+    } else {
+        let rx0 = if dims == 2 { Vec::new() } else { vec![r; it] };
+        let ry0 = if dims == 1 { Vec::new() } else { vec![r; it] };
+        let start0 = out.len();
+        boxes(&rx0, false, repeat, out);
+        boxes(&ry0, true, repeat, out);
+        for s in &mut out[start0..] {
+            s.preserve_orig = true;
+        }
+        if let Some(last) = out.last_mut() {
+            last.save_key = true;
+        }
+        let mut rest = step(OP_RESTORE_ORIG, [0; 4], &[]);
+        rest.combine = true;
+        out.push(rest);
+        boxes(&rx1, false, repeat, out);
+        boxes(&ry1, true, repeat, out);
+        let mut mix = step(OP_FASTBOX_MIX, [0, 0, 0, 0], &[frac]);
+        mix.use_key = true;
+        out.push(mix);
+    }
+}
+
+fn emit_resample_steps(r: &filmcraft_render::gpufx::Resample, w: u32, h: u32, out: &mut Vec<Step>) {
+    let op = if (r.opacity - 1.0).abs() < 1e-6 { 1.0 } else { r.opacity };
+    match (&r.inv, r.rect[0]) {
+        (Some(forward), u32::MAX) => {
+            let mut m = *forward;
+            let (mut cur_w, mut cur_h) = (w, h);
+            for _ in 0..16 {
+                let sx = (m.a * m.a + m.b * m.b).sqrt();
+                let sy = (m.c * m.c + m.d * m.d).sqrt();
+                let minify = 1.0 / sx.min(sy).max(1e-6);
+                if !(minify >= 2.0 && cur_w >= 4 && cur_h >= 4) {
+                    break;
+                }
+                out.push(step(OP_DOWNSAMPLE_2X, [cur_w, cur_h, 0, 0], &[]));
+                cur_w = (cur_w / 2).max(1);
+                cur_h = (cur_h / 2).max(1);
+                m = m.then_apply(&filmcraft_geom::Affine::scale(2.0, 2.0));
+            }
+            if let Some(inv) = m.inverse() {
+                let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, cur_w as f64, cur_h as f64));
+                let y0 = (b.y.floor().max(0.0) as u32).min(h);
+                let y1 = (b.bottom().ceil().max(0.0) as u32).min(h);
+                let x0 = (b.x.floor().max(0.0) as u32).min(w);
+                let x1 = (b.right().ceil().max(0.0) as u32).min(w);
+                let rect = [x0, x1, y0.min(y1), y1];
+                out.push(step(
+                    OP_RESAMPLE,
+                    rect,
+                    &[inv.a as f32, inv.b as f32, inv.c as f32, inv.d as f32, inv.e as f32, inv.f as f32, op, 1.0, cur_w as f32, cur_h as f32],
+                ));
+            } else {
+                out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8]));
+            }
+        }
+        (Some(m), _) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
+        (None, _) => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
+    }
+}
+
+fn emit_accum_resamples(samples: &[filmcraft_render::gpufx::Resample], opacities: &[f32], w: u32, h: u32, out: &mut Vec<Step>) {
+    let start = out.len();
+    let inv_n = 1.0 / samples.len().max(1) as f32;
+    let mut z = step(OP_DAG_ZERO, [0; 4], &[]);
+    z.dag_save_zero = true;
+    z.dag_save = Some(1);
+    out.push(z);
+    for (r, &op) in samples.iter().zip(opacities.iter()) {
+        if r.inv.is_none() {
+            continue;
+        }
+        let s0 = out.len();
+        emit_resample_steps(r, w, h, out);
+        if let Some(first) = out.get_mut(s0) {
+            first.dag_load_cur = Some(0);
+        }
+        let mut acc = step(OP_ACCUM_WEIGHTED, [0; 4], &[op * inv_n]);
+        acc.dag_aux = Some(1);
+        acc.dag_save = Some(1);
+        out.push(acc);
+    }
+    if out.len() > start
+        && let Some(last) = out.last_mut()
+    {
+        last.dag_final_cur = Some(1);
+    }
+}
+
+fn transform_motion_blur_steps(samples: &[filmcraft_render::gpufx::Resample; 7], opacities: &[f32; 7], w: u32, h: u32, out: &mut Vec<Step>) {
+    if samples.iter().any(|r| r.rect[0] == u32::MAX) {
+        emit_accum_resamples(samples, opacities, w, h, out);
+        return;
+    }
+    let mut s0 = motion_resample_chunk(&samples[..4], &opacities[..4], 1);
+    s0.preserve_orig = true;
+    s0.save_key = true;
+    out.push(s0);
+    let mut rest = step(OP_RESTORE_ORIG, [0; 4], &[]);
+    rest.combine = true;
+    out.push(rest);
+    let mut s1 = motion_resample_chunk(&samples[4..], &opacities[4..], 2);
+    s1.use_key = true;
+    out.push(s1);
+}
+
+fn ec_glow_steps(op: &FxOp, out: &mut Vec<Step>) {
+    if let FxOp::EcGlow { thr, intensity, alpha_based, use_colors, ca, cb, looping, loops, phase, mid, mode, glow_op, rx, ry } = op {
+        let mut ext = step(
+            OP_EC_GLOW_EXTRACT,
+            [u32::from(*alpha_based), u32::from(*use_colors), *looping, 0],
+            &[*thr, *loops, *phase, *mid, ca[0], ca[1], ca[2], 0.0, cb[0], cb[1], cb[2]],
+        );
+        ext.preserve_orig = true;
+        out.push(ext);
+        let blur_start = out.len();
+        boxes(rx, false, false, out);
+        boxes(ry, true, false, out);
+        for s in &mut out[blur_start..] {
+            s.preserve_orig = true;
+        }
+        let mut comb = step(OP_EC_GLOW_COMBINE, [*mode, u32::from(*alpha_based), *glow_op, 0], &[*intensity]);
+        comb.combine = true;
+        out.push(comb);
+    }
+}
+
+fn channel_blur_steps(rx: &[Vec<u32>; 4], ry: &[Vec<u32>; 4], repeat: bool, out: &mut Vec<Step>) {
+    if (0..4).all(|c| rx[c].is_empty() && ry[c].is_empty()) {
+        return;
+    }
+    let mut init = step(OP_CHANNEL_COPY, [4, 0, 0, 0], &[]);
+    init.dag_save_zero = true;
+    init.dag_save = Some(1);
+    out.push(init);
+    for ch in 0..4 {
+        if rx[ch].is_empty() && ry[ch].is_empty() {
+            continue;
+        }
+        let s0 = out.len();
+        boxes(&rx[ch], false, repeat, out);
+        boxes(&ry[ch], true, repeat, out);
+        if let Some(first) = out.get_mut(s0) {
+            first.dag_load_cur = Some(0);
+        }
+        let mut copy = step(OP_CHANNEL_COPY, [ch as u32, 0, 0, 0], &[]);
+        copy.dag_aux = Some(1);
+        copy.dag_save = Some(1);
+        out.push(copy);
+    }
+    if let Some(last) = out.last_mut() {
+        last.dag_final_cur = Some(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn focus_blur_steps(
+    active: bool,
+    levels: &[(Vec<u32>, Vec<u32>); 4],
+    cx: f32,
+    cy: f32,
+    linear: bool,
+    sin_a: f32,
+    cos_a: f32,
+    size: f32,
+    feather: f32,
+    show: bool,
+    out: &mut Vec<Step>,
+) {
+    if active {
+        let lv = [0.0f32, 0.125, 0.25, 0.5, 1.0];
+        let mut prev_slot = 0u8;
+        let mut started = false;
+        for (idx, (bx, by)) in levels.iter().enumerate() {
+            let i = idx + 1;
+            let cur_slot = if bx.is_empty() && by.is_empty() {
+                0u8
+            } else {
+                let target = if i % 2 == 1 { 1u8 } else { 3u8 };
+                let s0 = out.len();
+                boxes(bx, false, true, out);
+                boxes(by, true, true, out);
+                if let Some(first) = out.get_mut(s0) {
+                    if !started {
+                        first.dag_save_zero = true;
+                        started = true;
+                    }
+                    first.dag_load_cur = Some(0);
+                }
+                if let Some(last) = out.last_mut() {
+                    last.dag_save = Some(target);
+                }
+                target
+            };
+            let mut mix = step(OP_FOCUS_MIX, [i as u32, u32::from(linear), 0, 0], &[cx, cy, sin_a, cos_a, size, feather, lv[idx], lv[i]]);
+            if !started {
+                mix.dag_save_zero = true;
+                started = true;
+            }
+            mix.dag_load_cur = Some(cur_slot);
+            mix.dag_aux = Some(prev_slot);
+            if i > 1 {
+                mix.dag_mask = Some(2);
+            }
+            mix.dag_save = Some(2);
+            out.push(mix);
+            prev_slot = cur_slot;
+        }
+        if show {
+            let mut sh = step(OP_FOCUS_SHOW, [u32::from(linear), 0, 0, 0], &[cx, cy, sin_a, cos_a, size, feather]);
+            sh.dag_load_cur = Some(2);
+            out.push(sh);
+        } else if let Some(last) = out.last_mut() {
+            last.dag_final_cur = Some(2);
+        }
+    } else if show {
+        out.push(step(OP_FOCUS_SHOW, [u32::from(linear), 0, 0, 0], &[cx, cy, sin_a, cos_a, size, feather]));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn long_shadow_steps(
+    active: bool,
+    dx: f32,
+    dy: f32,
+    len: f32,
+    reach: f32,
+    color: [f32; 3],
+    opacity: f32,
+    fade: bool,
+    only: bool,
+    blur_rx: &[u32],
+    blur_ry: &[u32],
+    out: &mut Vec<Step>,
+) {
+    if !active {
+        return;
+    }
+    let mut init = step(OP_LONG_SHADOW_INIT, [0; 4], &[]);
+    init.dag_save_zero = true;
+    out.push(init);
+    let mut s = 1.0f32;
+    while s <= reach * 2.0 {
+        out.push(step(OP_LONG_SHADOW_STEP, [0; 4], &[dx, dy, s]));
+        s *= 2.0;
+    }
+    out.push(step(OP_LONG_SHADOW_MASK, [u32::from(fade), 0, 0, 0], &[len, reach, opacity]));
+    boxes(blur_rx, false, false, out);
+    boxes(blur_ry, true, false, out);
+    let mut fin = step(OP_LONG_SHADOW_FINISH, [u32::from(only), 0, 0, 0], &[color[0], color[1], color[2]]);
+    fin.dag_aux = Some(0);
+    out.push(fin);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wonder_glow_steps(
+    threshold: f32,
+    sat: f32,
+    use_color: bool,
+    color: [f32; 3],
+    boxes_arr: &[(Vec<u32>, Vec<u32>); 3],
+    inten: f32,
+    screen: bool,
+    out: &mut Vec<Step>,
+) {
+    let mut hi = step(OP_VFX_HIGHLIGHTS, [u32::from(use_color), 0, 0, 0], &[threshold, 0.15, sat, 0.0, color[0], color[1], color[2]]);
+    hi.dag_save_zero = true;
+    hi.dag_save = Some(1);
+    out.push(hi);
+    let mut z = step(OP_DAG_ZERO, [0; 4], &[]);
+    z.dag_save = Some(2);
+    out.push(z);
+    for (wgt, (bx, by)) in [0.45f32, 0.35, 0.2].iter().zip(boxes_arr.iter()) {
+        let s0 = out.len();
+        boxes(bx, false, false, out);
+        boxes(by, true, false, out);
+        let mut acc = step(OP_ACCUM_WEIGHTED, [0; 4], &[*wgt]);
+        acc.dag_aux = Some(2);
+        acc.dag_save = Some(2);
+        if out.len() > s0 {
+            out[s0].dag_load_cur = Some(1);
+        } else {
+            acc.dag_load_cur = Some(1);
+        }
+        out.push(acc);
+    }
+    let mut comp = step(OP_LIGHT_COMPOSITE, [u32::from(screen), 0, 0, 0], &[inten * 1.5, inten * 1.5, inten * 1.5]);
+    comp.dag_load_cur = Some(2);
+    comp.dag_aux = Some(0);
+    out.push(comp);
+}
+
+fn echo_glow_steps(threshold: f32, echoes: &[(Vec<u32>, Vec<u32>, f32)], norm: f32, color: [f32; 3], out: &mut Vec<Step>) {
+    let mut hi = step(OP_VFX_HIGHLIGHTS, [0; 4], &[threshold, 0.1, 1.0]);
+    hi.dag_save_zero = true;
+    hi.dag_save = Some(1);
+    out.push(hi);
+    let mut z = step(OP_DAG_ZERO, [0; 4], &[]);
+    z.dag_save = Some(2);
+    out.push(z);
+    for (bx, by, wgt) in echoes {
+        let s0 = out.len();
+        boxes(bx, false, false, out);
+        boxes(by, true, false, out);
+        let mut acc = step(OP_ACCUM_WEIGHTED, [0; 4], &[*wgt]);
+        acc.dag_aux = Some(2);
+        acc.dag_save = Some(2);
+        if out.len() > s0 {
+            out[s0].dag_load_cur = Some(1);
+        } else {
+            acc.dag_load_cur = Some(1);
+        }
+        out.push(acc);
+    }
+    let mut comp = step(OP_LIGHT_COMPOSITE, [0, 0, 1, 0], &[norm, norm, norm, 1.0, color[0], color[1], color[2]]);
+    comp.dag_load_cur = Some(2);
+    comp.dag_aux = Some(0);
+    out.push(comp);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_glow_steps(
+    threshold: f32,
+    width_rx: &[u32],
+    width_ry: &[u32],
+    halo_rx: &[u32],
+    halo_ry: &[u32],
+    inten: f32,
+    color: [f32; 3],
+    only: bool,
+    out: &mut Vec<Step>,
+) {
+    let mut edge = step(OP_SOBEL_EDGE, [0; 4], &[threshold]);
+    edge.dag_save_zero = true;
+    out.push(edge);
+    if !width_rx.is_empty() || !width_ry.is_empty() {
+        boxes(width_rx, false, false, out);
+        boxes(width_ry, true, false, out);
+        out.push(step(OP_EDGE_CLAMP, [0; 4], &[]));
+    }
+    if let Some(last) = out.last_mut() {
+        last.dag_save = Some(1);
+    }
+    let s0 = out.len();
+    boxes(halo_rx, false, false, out);
+    boxes(halo_ry, true, false, out);
+    let mut fin = step(OP_EDGE_GLOW_FINISH, [u32::from(only), 0, 0, 0], &[color[0], color[1], color[2], inten]);
+    if out.len() > s0 {
+        out[s0].dag_load_cur = Some(1);
+    } else {
+        fin.dag_load_cur = Some(1);
+    }
+    fin.dag_aux = Some(0);
+    fin.dag_mask = Some(1);
+    out.push(fin);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn glint_steps(threshold: f32, rays: u32, len: f32, reach: f32, rot: f32, gain: [f32; 3], color: [f32; 3], colorize: f32, out: &mut Vec<Step>) {
+    let mut hi = step(OP_VFX_HIGHLIGHTS, [0; 4], &[threshold, 0.08, 1.0]);
+    hi.dag_save_zero = true;
+    hi.dag_save = Some(1);
+    out.push(hi);
+    let mut z = step(OP_DAG_ZERO, [0; 4], &[]);
+    z.dag_save = Some(2);
+    out.push(z);
+    let decay_len = (len * 0.35).max(1.0);
+    let a = (-1.0 / decay_len).exp();
+    let norm = 1.0 - a;
+    let ray_reach = reach * 0.35;
+    for i in 0..rays {
+        let ang = rot + std::f32::consts::TAU * i as f32 / rays as f32;
+        let (dx0, dy0) = (ang.cos(), ang.sin());
+        let s0 = out.len();
+        let mut n = 1.0f32;
+        while n < ray_reach * 3.0 {
+            let k = a.powf(n);
+            out.push(step(OP_STREAK_STEP, [0; 4], &[dx0 * n, dy0 * n, k]));
+            n *= 2.0;
+        }
+        let mut acc = step(OP_ACCUM_WEIGHTED, [0; 4], &[norm]);
+        acc.dag_aux = Some(2);
+        acc.dag_save = Some(2);
+        if out.len() > s0 {
+            out[s0].dag_load_cur = Some(1);
+        } else {
+            acc.dag_load_cur = Some(1);
+        }
+        out.push(acc);
+    }
+    let mut comp = step(OP_LIGHT_COMPOSITE, [0, 0, u32::from(colorize > 0.0), 0], &[gain[0], gain[1], gain[2], colorize, color[0], color[1], color[2]]);
+    comp.dag_load_cur = Some(2);
+    comp.dag_aux = Some(0);
+    out.push(comp);
+}
+
+fn volumetric_rays_steps(threshold: f32, center: (f32, f32), len: f32, gain: [f32; 3], only: bool, size: (u32, u32), out: &mut Vec<Step>) {
+    let (cx, cy) = center;
+    let (w, h) = size;
+    let mut hi = step(OP_VFX_HIGHLIGHTS, [0; 4], &[threshold, 0.1, 1.0]);
+    hi.dag_save_zero = true;
+    out.push(hi);
+    let (mut cur_w, mut cur_h) = (w, h);
+    let mut down = 1.0f32;
+    for _ in 0..16 {
+        if cur_w <= 960 {
+            break;
+        }
+        out.push(step(OP_DOWNSAMPLE_2X, [cur_w, cur_h, 0, 0], &[]));
+        cur_w = (cur_w / 2).max(1);
+        cur_h = (cur_h / 2).max(1);
+        down *= 2.0;
+    }
+    out.push(step(OP_VOLUMETRIC_RAYS, [cur_w, cur_h, 0, 0], &[cx / down, cy / down, len]));
+    if down > 1.0 {
+        let m = filmcraft_geom::Affine::scale(w as f64 / cur_w as f64, h as f64 / cur_h as f64);
+        if let Some(inv) = m.inverse() {
+            out.push(step(
+                OP_RESAMPLE,
+                [0, w, 0, h],
+                &[inv.a as f32, inv.b as f32, inv.c as f32, inv.d as f32, inv.e as f32, inv.f as f32, 1.0, 1.0, cur_w as f32, cur_h as f32],
+            ));
+        }
+    }
+    let mut comp = step(OP_LIGHT_COMPOSITE, [0, u32::from(only), 0, 0], &[gain[0], gain[1], gain[2]]);
+    comp.dag_aux = Some(0);
+    out.push(comp);
+}
+
+fn spacer_steps(op: &FxOp, w: u32, h: u32, out: &mut Vec<Step>) {
+    if let FxOp::Spacer { resample, x0, y0, x1, y1, radius, fill, fill_color } = op {
+        emit_resample_steps(resample, w, h, out);
+        if *radius > 0.0 || *fill {
+            out.push(step(OP_SPACER_FINISH, [u32::from(*fill), 0, 0, 0], &[*x0, *y0, *x1, *y1, *radius, fill_color[0], fill_color[1], fill_color[2]]));
+        }
+    }
+}
+
+fn ec_color_and_blur_steps(op: &FxOp, out: &mut Vec<Step>) {
+    match op {
+        FxOp::EcBrightnessContrast { br, ct, legacy } if *br != 0.0 || *ct != 0.0 => {
+            out.push(step(OP_EC_BRIGHTNESS_CONTRAST, [u32::from(*legacy), 0, 0, 0], &[*br, *ct]));
+        }
+        FxOp::EcTritone { hi, mid, sh, blend } => {
+            out.push(step(OP_EC_TRITONE, [0; 4], &[hi[0], hi[1], hi[2], *blend, mid[0], mid[1], mid[2], 0.0, sh[0], sh[1], sh[2]]));
+        }
+        FxOp::EcBlackWhite { weights, tint, tint_color } => {
+            out.push(step(
+                OP_EC_BLACKWHITE,
+                [u32::from(*tint), 0, 0, 0],
+                &[weights[0], weights[1], weights[2], weights[3], weights[4], weights[5], tint_color[0], tint_color[1], tint_color[2]],
+            ));
+        }
+        FxOp::EcVibrance { vib, sat } => out.push(step(OP_EC_VIBRANCE, [0; 4], &[*vib, *sat])),
+        FxOp::EcExposure { gain, offset, gamma, bypass } => {
+            out.push(step(
+                OP_EC_EXPOSURE,
+                [u32::from(*bypass), 0, 0, 0],
+                &[gain[0], gain[1], gain[2], 0.0, offset[0], offset[1], offset[2], 0.0, gamma[0], gamma[1], gamma[2]],
+            ));
+        }
+        FxOp::EcHueSat { hue, sat, light, colorize, ch, cs, cl, ranges, n_ranges } => {
+            let mut s = step(OP_EC_HUESAT, [u32::from(*colorize), *n_ranges, 0, 0], &[*hue, *sat, *light, 0.0, *ch, *cs, *cl]);
+            s.samples_3d = ranges.clone();
+            out.push(s);
+        }
+        FxOp::EcCurves { lut: Some(aux) } => {
+            let mut s = step(OP_EC_CURVES, [0; 4], &[]);
+            s.aux_image = Some(aux.clone());
+            out.push(s);
+        }
+        FxOp::EcUnmult { white, level, soft, decon, clip } => {
+            out.push(step(OP_EC_UNMULT, [u32::from(*white), u32::from(*decon), u32::from(*clip), 0], &[*level, *soft]));
+        }
+        FxOp::EcSpill { key, amt, accurate } => {
+            out.push(step(OP_EC_SPILL, [u32::from(*accurate), 0, 0, 0], &[key[0], key[1], key[2], *amt]));
+        }
+        FxOp::EcFill { color, invert, opacity } => {
+            out.push(step(OP_EC_FILL, [u32::from(*invert), 0, 0, 0], &[color[0], color[1], color[2], *opacity]));
+        }
+        FxOp::EcCcVignette { amt, cx, cy, dist, pin } if *amt != 0.0 => {
+            out.push(step(OP_EC_CC_VIGNETTE, [0; 4], &[*amt, *cx, *cy, *dist, *pin]));
+        }
+        FxOp::EcMotionTile { tcx, tcy, tw, th, mirror, phase, hshift } => {
+            out.push(step(OP_EC_MOTION_TILE, [u32::from(*mirror), u32::from(*hshift), 0, 0], &[*tcx, *tcy, *tw, *th, *phase]));
+        }
+        FxOp::EcCcRadialFast { cx, cy, s, mode } if *s > 0.0 => {
+            out.push(step(OP_EC_CC_RADIAL_FAST, [*mode, 0, 0, 0], &[*cx, *cy, *s]));
+        }
+        FxOp::EcRadialBlur { cx, cy, amount, zoom } if amount.abs() >= 1e-6 => {
+            out.push(step(OP_EC_RADIAL_BLUR, [u32::from(*zoom), 0, 0, 0], &[*cx, *cy, *amount]));
+        }
+        _ => {}
+    }
+}
+
+fn ec_adv_spill_steps(op: &FxOp, w: u32, h: u32, out: &mut Vec<Step>) {
+    let FxOp::EcAdvSpill { ultra, amt, range, luma, key, key_hue, tol, desat, neutral } = op else { return };
+    if *ultra {
+        out.push(step(OP_EC_ADV_SPILL, [1, 0, 0, 0], &[*amt, *range, *luma, *tol, key[0], key[1], key[2], *key_hue, *desat, *neutral]));
+        return;
+    }
+    let mut ex = step(OP_EC_ADV_SPILL_EXCESS, [0; 4], &[]);
+    ex.dag_save_zero = true;
+    out.push(ex);
+    let (mut cur_w, mut cur_h) = (w, h);
+    for _ in 0..16 {
+        if cur_w <= 1 && cur_h <= 1 {
+            break;
+        }
+        out.push(step(OP_DOWNSAMPLE_2X, [cur_w, cur_h, 0, 0], &[]));
+        cur_w = (cur_w / 2).max(1);
+        cur_h = (cur_h / 2).max(1);
+    }
+    if let Some(last) = out.last_mut() {
+        last.dag_save = Some(1);
+    }
+    let mut ap = step(OP_EC_ADV_SPILL, [0, 0, 0, 0], &[*amt, *range, *luma, *tol, key[0], key[1], key[2], *key_hue, *desat, *neutral]);
+    ap.dag_load_cur = Some(0);
+    ap.dag_aux = Some(1);
+    out.push(ap);
+}
+
+fn ec_simple_choker_steps(choke: f32, matte_view: bool, out: &mut Vec<Step>) {
+    if choke.abs() <= 1e-6 {
+        if matte_view {
+            let mut ap = step(OP_EC_CHOKER_APPLY, [2, 1, 0, 0], &[0.0]);
+            ap.dag_save_zero = true;
+            ap.dag_aux = Some(0);
+            out.push(ap);
+        }
+        return;
+    }
+    let dilate = u32::from(choke < 0.0);
+    let rad = choke.abs();
+    let r0 = rad.floor() as u32;
+    let frac = rad - r0 as f32;
+    let mut init = step(OP_ALPHA_EXTRACT, [0; 4], &[]);
+    init.dag_save_zero = true;
+    init.dag_save = Some(1);
+    out.push(init);
+    if r0 > 0 {
+        out.push(step(OP_EC_CHOKER_MORPH, [r0, dilate, 0, 0], &[]));
+        out.push(step(OP_EC_CHOKER_MORPH, [r0, dilate, 1, 0], &[]));
+    }
+    if let Some(last) = out.last_mut() {
+        last.dag_save = Some(2);
+    }
+    if frac >= 1e-4 {
+        let mut mx = step(OP_EC_CHOKER_MORPH, [r0 + 1, dilate, 0, 0], &[]);
+        mx.dag_load_cur = Some(1);
+        out.push(mx);
+        out.push(step(OP_EC_CHOKER_MORPH, [r0 + 1, dilate, 1, 0], &[]));
+        let mut ap = step(OP_EC_CHOKER_APPLY, [1, u32::from(matte_view), 0, 0], &[frac]);
+        ap.dag_aux = Some(0);
+        ap.dag_mask = Some(2);
+        out.push(ap);
+    } else {
+        let mut ap = step(OP_EC_CHOKER_APPLY, [0, u32::from(matte_view), 0, 0], &[0.0]);
+        ap.dag_load_cur = Some(2);
+        ap.dag_aux = Some(0);
+        out.push(ap);
+    }
+}
+
+fn ec_fractal_noise_steps(n: &filmcraft_render::gpufx::EcFractalNoiseOp, out: &mut Vec<Step>) {
+    let flags = n.kind
+        | (n.noise_type << 8)
+        | (n.overflow << 12)
+        | (u32::from(n.invert) << 16)
+        | (u32::from(n.sub_rotation) << 17)
+        | (u32::from(n.cycle.is_some()) << 18);
+    let cyc = n.cycle.unwrap_or([0.0, 1.0, 0.0]);
+    let mut st = step(
+        OP_EC_FRACTAL_NOISE,
+        [flags, n.seed, n.n_oct, n.mode],
+        &[n.contrast, n.brightness, n.rot.0, n.rot.1, n.size[0], n.size[1], n.norm, n.opacity, n.blend, cyc[0], cyc[1], cyc[2]],
+    );
+    st.aux_image = Some(n.octaves.clone());
+    out.push(st);
+}
+
+fn ec_add_grain_steps(g: &filmcraft_render::gpufx::EcAddGrainOp, out: &mut Vec<Step>) {
+    if g.intensity <= 0.0 && g.view != 1 {
+        return;
+    }
+    let flags = g.view | (g.mode << 4) | (u32::from(g.mono) << 8) | (u32::from(g.show_box) << 9);
+    let cb_data = vec![
+        [g.channel_balance[0][0], g.channel_balance[0][1], g.channel_balance[0][2], 0.0],
+        [g.channel_balance[1][0], g.channel_balance[1][1], g.channel_balance[1][2], 0.0],
+        [g.channel_balance[2][0], g.channel_balance[2][1], g.channel_balance[2][2], 0.0],
+    ];
+    let mut st = step(
+        OP_EC_ADD_GRAIN,
+        [flags, g.seed, 0, 0],
+        &[
+            g.intensity * 0.25,
+            g.size,
+            g.aspect,
+            g.saturation,
+            g.channel_intensity[0],
+            g.channel_intensity[1],
+            g.channel_intensity[2],
+            g.tint_amount,
+            g.channel_size[0],
+            g.channel_size[1],
+            g.channel_size[2],
+            g.midpoint,
+            g.tint[0],
+            g.tint[1],
+            g.tint[2],
+            g.frame,
+            g.tones[0],
+            g.tones[1],
+            g.tones[2],
+            0.0,
+            g.balance[0],
+            g.balance[1],
+            g.balance[2],
+            0.0,
+            g.preview_rect[0],
+            g.preview_rect[1],
+            g.preview_rect[2],
+            g.preview_rect[3],
+            g.box_color[0],
+            g.box_color[1],
+            g.box_color[2],
+            0.0,
+        ],
+    );
+    st.aux_image = Some(filmcraft_render::gpufx::AuxRgbaImage { w: 3, h: 1, texels: Arc::new(cb_data) });
+    out.push(st);
+}
+
+fn ec_keylight_steps(k: &filmcraft_render::gpufx::EcKeylightOp, out: &mut Vec<Step>) {
+    if k.view == 0 {
+        return;
+    }
+    let s = k.screen;
+    let pi = if s[1] >= s[0] && s[1] >= s[2] {
+        1usize
+    } else if s[2] >= s[0] {
+        2
+    } else {
+        0
+    };
+    let (a, b) = match pi {
+        0 => (1usize, 2usize),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let (o1, o2) = if s[a] >= s[b] { (a, b) } else { (b, a) };
+    let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+    let neut = |c: [f32; 3], bias: [f32; 3]| {
+        let l = luma(bias).max(1e-4);
+        [c[0] * l / bias[0].max(1e-4), c[1] * l / bias[1].max(1e-4), c[2] * l / bias[2].max(1e-4)]
+    };
+    let sa = neut(s, k.abias);
+    let sd = (sa[pi] - (k.bal * sa[o1] + (1.0 - k.bal) * sa[o2])).max(1e-3);
+
+    let mut matte = step(
+        OP_EC_KEYLIGHT_MATTE,
+        [pi as u32, o1 as u32, o2 as u32, 0],
+        &[s[0], s[1], s[2], k.gain, k.abias[0], k.abias[1], k.abias[2], k.bal, k.cb, k.cw, sd, 0.0],
+    );
+    matte.dag_save_zero = true;
+    out.push(matte);
+
+    let mut has_frac = 0u32;
+    let mut frac = 0.0f32;
+    if k.sg.abs() > 1e-4 {
+        let dilate = u32::from(k.sg > 0.0);
+        let rad = k.sg.abs();
+        let r0 = rad.floor() as u32;
+        frac = rad - r0 as f32;
+        if let Some(last) = out.last_mut() {
+            last.dag_save = Some(1);
+        }
+        if r0 > 0 {
+            out.push(step(OP_EC_CHOKER_MORPH, [r0, dilate, 0, 0], &[]));
+            out.push(step(OP_EC_CHOKER_MORPH, [r0, dilate, 1, 0], &[]));
+        }
+        if frac >= 1e-4 {
+            if let Some(last) = out.last_mut() {
+                last.dag_save = Some(2);
+            }
+            let mut mx = step(OP_EC_CHOKER_MORPH, [r0 + 1, dilate, 0, 0], &[]);
+            mx.dag_load_cur = Some(1);
+            out.push(mx);
+            out.push(step(OP_EC_CHOKER_MORPH, [r0 + 1, dilate, 1, 0], &[]));
+            has_frac = 1;
+        }
+    }
+    if has_frac == 0 {
+        boxes(&k.rx, false, true, out);
+        boxes(&k.ry, true, true, out);
+    }
+
+    let flags = k.view | (u32::from(k.unpremultiply) << 8) | (u32::from(k.fg_cc) << 9) | (k.replace << 10) | (k.src_alpha_mode << 13);
+    let idx_pack = (pi as u32) | ((o1 as u32) << 2) | ((o2 as u32) << 4);
+    let mut apply = step(
+        OP_EC_KEYLIGHT_APPLY,
+        [flags, k.fg_sup.0, has_frac, idx_pack],
+        &[
+            s[0],
+            s[1],
+            s[2],
+            k.gain,
+            k.abias[0],
+            k.abias[1],
+            k.abias[2],
+            k.bal,
+            k.dbias[0],
+            k.dbias[1],
+            k.dbias[2],
+            sd,
+            k.rc[0],
+            k.rc[1],
+            k.rc[2],
+            frac,
+            k.fs,
+            k.fc,
+            k.fbr,
+            k.fg_sup.1,
+            k.fg_bal[0],
+            k.fg_bal[1],
+            k.fg_bal[2],
+            k.fg_sup.2,
+        ],
+    );
+    apply.dag_aux = Some(0);
+    if has_frac != 0 {
+        apply.dag_mask = Some(2);
+    }
+    out.push(apply);
+}
+
+fn drop_shadow_steps(op: &FxOp, out: &mut Vec<Step>) {
+    if let FxOp::DropShadow { dx, dy, color, opacity, rx, ry, only } = op {
+        let start = out.len();
+        out.push(step(OP_SHADOW_PREP, [0; 4], &[*dx, *dy, *opacity, 0.0, color[0], color[1], color[2]]));
+        boxes(rx, false, false, out);
+        boxes(ry, true, false, out);
+        if !*only {
+            for s in &mut out[start..] {
+                s.preserve_orig = true;
+            }
+            let mut over = step(OP_SHADOW_OVER, [0; 4], &[]);
+            over.combine = true;
+            out.push(over);
+        }
+    }
+}
+
 fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
     let mut out = Vec::new();
     match op {
@@ -301,6 +1188,13 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         FxOp::LumaKey { th, cut, invert } => out.push(step(OP_LUMA_KEY, [*invert as u32, 0, 0, 0], &[*th, *cut])),
         FxOp::Gamma { g } => out.push(step(OP_GAMMA, [0; 4], &[*g])),
         FxOp::Levels { ib, iw, ob, ow, g } => out.push(step(OP_LEVELS, [0; 4], &[*ib, *iw, *ob, *ow, *g])),
+        FxOp::LevelsFull { channels, clip_mask } => {
+            let mut p = [0.0f32; 25];
+            for (i, ch) in channels.iter().enumerate() {
+                p[i * 5..i * 5 + 5].copy_from_slice(ch);
+            }
+            out.push(step(OP_LEVELS_FULL, [*clip_mask, 0, 0, 0], &p));
+        }
         FxOp::Extract { lo, hi, soft, invert } => out.push(step(OP_EXTRACT, [*invert as u32, 0, 0, 0], &[*lo, *hi, *soft])),
         FxOp::Invert { channel: 4, blend } => out.push(step(OP_INVERT_ALPHA, [0; 4], &[*blend])),
         FxOp::Invert { channel, blend } => out.push(step(OP_INVERT, [*channel, 0, 0, 0], &[*blend])),
@@ -309,6 +1203,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             boxes(rx, false, *repeat, &mut out);
             boxes(ry, true, *repeat, &mut out);
         }
+        FxOp::FastBoxFrac { r, frac, it, dims, repeat } => fastbox_frac_steps(*r, *frac, *it, *dims, *repeat, &mut out),
         FxOp::DirectionalBlur { dx, dy, steps } => {
             if *steps >= 2 {
                 out.push(step(OP_DIRECTIONAL, [*steps, 0, 0, 0], &[*dx, *dy]));
@@ -351,44 +1246,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             out.push(s);
         }
         FxOp::Crop { x0, x1, y0, y1, feather } => out.push(step(OP_CROP, [0; 4], &[*x0, *x1, *y0, *y1, *feather])),
-        FxOp::Resample(r) => {
-            let op = if (r.opacity - 1.0).abs() < 1e-6 { 1.0 } else { r.opacity };
-            match (&r.inv, r.rect[0]) {
-                (Some(forward), u32::MAX) => {
-                    let mut m = *forward;
-                    let (mut cur_w, mut cur_h) = (w, h);
-                    for _ in 0..16 {
-                        let sx = (m.a * m.a + m.b * m.b).sqrt();
-                        let sy = (m.c * m.c + m.d * m.d).sqrt();
-                        let minify = 1.0 / sx.min(sy).max(1e-6);
-                        if !(minify >= 2.0 && cur_w >= 4 && cur_h >= 4) {
-                            break;
-                        }
-                        out.push(step(OP_DOWNSAMPLE_2X, [cur_w, cur_h, 0, 0], &[]));
-                        cur_w = (cur_w / 2).max(1);
-                        cur_h = (cur_h / 2).max(1);
-                        m = m.then_apply(&filmcraft_geom::Affine::scale(2.0, 2.0));
-                    }
-                    if let Some(inv) = m.inverse() {
-                        let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, cur_w as f64, cur_h as f64));
-                        let y0 = (b.y.floor().max(0.0) as u32).min(h);
-                        let y1 = (b.bottom().ceil().max(0.0) as u32).min(h);
-                        let x0 = (b.x.floor().max(0.0) as u32).min(w);
-                        let x1 = (b.right().ceil().max(0.0) as u32).min(w);
-                        let rect = [x0, x1, y0.min(y1), y1];
-                        out.push(step(
-                            OP_RESAMPLE,
-                            rect,
-                            &[inv.a as f32, inv.b as f32, inv.c as f32, inv.d as f32, inv.e as f32, inv.f as f32, op, 1.0, cur_w as f32, cur_h as f32],
-                        ));
-                    } else {
-                        out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8]));
-                    }
-                }
-                (Some(m), _) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
-                (None, _) => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
-            }
-        }
+        FxOp::Resample(r) => emit_resample_steps(r, w, h, &mut out),
         FxOp::HFlip => out.push(step(OP_HFLIP, [0; 4], &[])),
         FxOp::VFlip => out.push(step(OP_VFLIP, [0; 4], &[])),
         FxOp::Mirror { cx, cy, nx, ny } => out.push(step(OP_MIRROR, [0; 4], &[*cx, *cy, *nx, *ny])),
@@ -406,20 +1264,124 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
                 out.push(step(OP_SPHERIZE, [0; 4], &[*cx, *cy, *r]));
             }
         }
-        FxOp::DropShadow { dx, dy, color, opacity, rx, ry, only } => {
-            let start = out.len();
-            out.push(step(OP_SHADOW_PREP, [0; 4], &[*dx, *dy, *opacity, 0.0, color[0], color[1], color[2]]));
-            boxes(rx, false, false, &mut out);
-            boxes(ry, true, false, &mut out);
-            if !*only {
-                for s in &mut out[start..] {
-                    s.preserve_orig = true;
-                }
-                let mut over = step(OP_SHADOW_OVER, [0; 4], &[]);
-                over.combine = true;
-                out.push(over);
+        FxOp::MotionResample(samples) => {
+            if samples.iter().any(|r| r.rect[0] == u32::MAX) {
+                emit_accum_resamples(samples.as_slice(), &[1.0; 5], w, h, &mut out);
+            } else {
+                out.push(motion_resample_step(samples));
             }
         }
+        FxOp::TransformMotionBlur { samples, opacities } => transform_motion_blur_steps(samples, opacities, w, h, &mut out),
+        FxOp::Spacer { .. } => spacer_steps(op, w, h, &mut out),
+        FxOp::Strobe { active, color, blend } if *active => out.push(step(OP_STROBE, [0; 4], &[color[0], color[1], color[2], *blend])),
+        FxOp::Strobe { .. } => {}
+        FxOp::LogoCutout { bg, th, soft, unmult, invert } => {
+            out.push(step(OP_LOGO_CUTOUT, [u32::from(*unmult), u32::from(*invert), 0, 0], &[bg[0], bg[1], bg[2], *th, *soft]));
+        }
+        FxOp::Ramp { sx, sy, vx, vy, len2, sc, ec, radial, opacity } => {
+            out.push(step(OP_RAMP, [u32::from(*radial), 0, 0, 0], &[*sx, *sy, *vx, *vy, *len2, *opacity, sc[0], sc[1], sc[2], ec[0], ec[1], ec[2]]));
+        }
+        FxOp::FourColorGradient { pts, cols, blend_exp, opacity } => {
+            out.push(step(
+                OP_FOUR_COLOR_GRADIENT,
+                [0; 4],
+                &[
+                    pts[0][0], pts[0][1], pts[1][0], pts[1][1], pts[2][0], pts[2][1], pts[3][0], pts[3][1], cols[0][0], cols[0][1], cols[0][2], *blend_exp,
+                    cols[1][0], cols[1][1], cols[1][2], *opacity, cols[2][0], cols[2][1], cols[2][2], 0.0, cols[3][0], cols[3][1], cols[3][2], 0.0,
+                ],
+            ));
+        }
+        FxOp::Gradient { sx, sy, vx, vy, l2, sc, ec, shape, scatter, gamma, blend } => {
+            out.push(step(
+                OP_GRADIENT,
+                [*shape, 0, 0, 0],
+                &[*sx, *sy, *vx, *vy, *l2, *scatter, *gamma, *blend, sc[0], sc[1], sc[2], sc[3], ec[0], ec[1], ec[2], ec[3]],
+            ));
+        }
+        FxOp::TurbulentDisplace { kind, amount, size, ox, oy, cplx, ex, ey, ez, seed, pin } if amount.abs() >= 1e-4 => {
+            out.push(step(OP_TURBULENT_DISPLACE, [*kind, *seed, *pin, 0], &[*amount, *size, *ox, *oy, *cplx, *ex, *ey, *ez]));
+        }
+        FxOp::TurbulentDisplace { .. } => {}
+        FxOp::ChannelBlur { rx, ry, repeat } => channel_blur_steps(rx, ry, *repeat, &mut out),
+        FxOp::FocusBlur { active, levels, cx, cy, linear, sin_a, cos_a, size, feather, show } => {
+            focus_blur_steps(*active, levels, *cx, *cy, *linear, *sin_a, *cos_a, *size, *feather, *show, &mut out);
+        }
+        FxOp::Median { r } if *r > 0 => out.push(step(OP_MEDIAN, [*r, 0, 0, 0], &[])),
+        FxOp::Median { .. } => {}
+        FxOp::LongShadow { active, dx, dy, len, reach, color, opacity, fade, only, blur_rx, blur_ry } => {
+            long_shadow_steps(*active, *dx, *dy, *len, *reach, *color, *opacity, *fade, *only, blur_rx, blur_ry, &mut out);
+        }
+        FxOp::LightLeaks { c1, c2, inten, scale, dx, dy, t, seed, mode } => {
+            out.push(step(OP_LIGHT_LEAKS, [*seed, *mode, 0, 0], &[c1[0], c1[1], c1[2], *inten, c2[0], c2[1], c2[2], *scale, *dx, *dy, *t]));
+        }
+        FxOp::LightingEffects { lights, n_lights, amb, gloss, material, exposure, bump, white_high } => {
+            let mut s = step(OP_LIGHTING_EFFECTS, [*n_lights, u32::from(*white_high), 0, 0], &[amb[0], amb[1], amb[2], *gloss, *material, *exposure, *bump]);
+            if *n_lights > 0 {
+                s.samples_3d = Some(lights.clone());
+            }
+            out.push(s);
+        }
+        FxOp::AlphaGlow { rx, ry, bright, sc, ec, use_end, fade } if !rx.is_empty() || !ry.is_empty() => {
+            let mut ext = step(OP_ALPHA_EXTRACT, [0; 4], &[]);
+            ext.dag_save_zero = true;
+            out.push(ext);
+            boxes(rx, false, false, &mut out);
+            boxes(ry, true, false, &mut out);
+            let mut fin = step(OP_ALPHA_GLOW_FINISH, [u32::from(*use_end), u32::from(*fade), 0, 0], &[*bright, sc[0], sc[1], sc[2], ec[0], ec[1], ec[2]]);
+            fin.dag_aux = Some(0);
+            out.push(fin);
+        }
+        FxOp::AlphaGlow { .. } => {}
+        FxOp::WonderGlow { threshold, sat, use_color, color, boxes: bx, inten, screen } => {
+            wonder_glow_steps(*threshold, *sat, *use_color, *color, bx, *inten, *screen, &mut out);
+        }
+        FxOp::EchoGlow { threshold, echoes, norm, color } => echo_glow_steps(*threshold, echoes, *norm, *color, &mut out),
+        FxOp::EdgeGlow { threshold, width_rx, width_ry, halo_rx, halo_ry, inten, color, only } => {
+            edge_glow_steps(*threshold, width_rx, width_ry, halo_rx, halo_ry, *inten, *color, *only, &mut out);
+        }
+        FxOp::Glint { threshold, rays, len, reach, rot, gain, color, colorize } => {
+            glint_steps(*threshold, *rays, *len, *reach, *rot, *gain, *color, *colorize, &mut out);
+        }
+        FxOp::VolumetricRays { threshold, cx, cy, len, gain, only } => {
+            volumetric_rays_steps(*threshold, (*cx, *cy), *len, *gain, *only, (w, h), &mut out);
+        }
+        FxOp::TrackMatte { matte: Some(aux), m, use_luma, reverse } => {
+            let mut s = step(OP_TRACK_MATTE, [aux.w, aux.h, u32::from(*use_luma), u32::from(*reverse)], m);
+            s.aux_image = Some(aux.clone());
+            out.push(s);
+        }
+        FxOp::TrackMatte { matte: None, .. } => {}
+        FxOp::EcBrightnessContrast { .. }
+        | FxOp::EcTritone { .. }
+        | FxOp::EcBlackWhite { .. }
+        | FxOp::EcVibrance { .. }
+        | FxOp::EcExposure { .. }
+        | FxOp::EcHueSat { .. }
+        | FxOp::EcCurves { .. }
+        | FxOp::EcUnmult { .. }
+        | FxOp::EcSpill { .. }
+        | FxOp::EcFill { .. }
+        | FxOp::EcCcVignette { .. }
+        | FxOp::EcMotionTile { .. }
+        | FxOp::EcCcRadialFast { .. }
+        | FxOp::EcRadialBlur { .. } => ec_color_and_blur_steps(op, &mut out),
+        FxOp::EcAdvSpill { .. } => ec_adv_spill_steps(op, w, h, &mut out),
+        FxOp::EcKeylight(k) => ec_keylight_steps(k, &mut out),
+        FxOp::EcFractalNoise(n) => ec_fractal_noise_steps(n, &mut out),
+        FxOp::EcAddGrain(g) => ec_add_grain_steps(g, &mut out),
+        FxOp::EcSimpleChoker { choke, matte_view } => ec_simple_choker_steps(*choke, *matte_view, &mut out),
+        FxOp::RgbSplit { amt, radial, ux, uy, cx, cy, maxd, blend } => rgb_split_steps(*radial, [*amt, *ux, *uy, *blend, *cx, *cy, *maxd], &mut out),
+        FxOp::LensFlare { cx, cy, scale, core_k, tint_k, lens, ghosts, ghost_tr } => {
+            out.push(lens_flare_step([*cx, *cy, *scale, *core_k, tint_k[0], tint_k[1], tint_k[2]], *lens, *ghosts, ghost_tr));
+        }
+        FxOp::Magnify { cx, cy, mag, r, fe, op, square, mode } => {
+            out.push(step(OP_MAGNIFY, [*square as u32, *mode, 0, 0], &[*cx, *cy, *mag, *r, *fe, *op]));
+        }
+        FxOp::RoundedCrop { l, t, r, b, rad, fe, border, bc } => {
+            out.push(step(OP_ROUNDED_CROP, [0; 4], &[*l, *t, *r, *b, *rad, *fe, *border, 0.0, bc[0], bc[1], bc[2]]));
+        }
+        FxOp::CloneGrid { cols, rows, gap, mirror, tw, th, scale } => clone_grid_steps(*cols, *rows, *mirror, [*gap, *tw, *th, *scale], &mut out),
+        FxOp::DropShadow { .. } => drop_shadow_steps(op, &mut out),
         FxOp::Basic3d { n, u, v, focal, z0 } => {
             out.push(step(OP_BASIC_3D, [0; 4], &[n[0], n[1], n[2], *focal, u[0], u[1], u[2], *z0, v[0], v[1], v[2], n[2] * z0]))
         }
@@ -485,24 +1447,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         FxOp::Lumetri(op) => push_lumetri_steps(op, false, &mut out),
         FxOp::ColorDag(dag) => push_color_dag_steps(dag, &mut out),
         FxOp::VfxDag(dag) => push_vfx_dag_steps(dag, w, h, &mut out),
-        FxOp::EcGlow { thr, intensity, alpha_based, use_colors, ca, cb, looping, loops, phase, mid, mode, rx, ry } => {
-            let mut ext = step(
-                OP_EC_GLOW_EXTRACT,
-                [u32::from(*alpha_based), u32::from(*use_colors), *looping, 0],
-                &[*thr, *loops, *phase, *mid, ca[0], ca[1], ca[2], 0.0, cb[0], cb[1], cb[2]],
-            );
-            ext.preserve_orig = true;
-            out.push(ext);
-            let blur_start = out.len();
-            boxes(rx, false, false, &mut out);
-            boxes(ry, true, false, &mut out);
-            for s in &mut out[blur_start..] {
-                s.preserve_orig = true;
-            }
-            let mut comb = step(OP_EC_GLOW_COMBINE, [*mode, u32::from(*alpha_based), 0, 0], &[*intensity]);
-            comb.combine = true;
-            out.push(comb);
-        }
+        FxOp::EcGlow { .. } => ec_glow_steps(op, &mut out),
         FxOp::EcTurbulentDisplace { kind, amount, size, off_x, off_y, octaves, evo, cycle, seed, pin, locked } => {
             out.push(step(OP_EC_TURBULENT_DISPLACE, [*kind, *pin, u32::from(*locked), *seed], &[*amount, *size, *off_x, *off_y, *octaves, *evo, *cycle]));
         }
@@ -606,6 +1551,7 @@ fn push_lumetri_steps(op: &filmcraft_render::gpufx::LumetriOp, dag_unmasked: boo
         show_mask,
         node_mask,
         grade_space,
+        curves_grade_space,
         hdr_specular,
         ..
     } = op;
@@ -656,6 +1602,11 @@ fn push_lumetri_steps(op: &filmcraft_render::gpufx::LumetriOp, dag_unmasked: boo
         filmcraft_color::GradeSpace::Pq { norm, .. } => (1u32, *norm, 0.0f32),
         filmcraft_color::GradeSpace::Hlg { white, gamma } => (2u32, *white, *gamma),
     };
+    let (chdr_mode, chdr_a, chdr_b) = match curves_grade_space {
+        filmcraft_color::GradeSpace::Sdr => (0u32, 0.0f32, 0.0f32),
+        filmcraft_color::GradeSpace::Pq { norm, .. } => (1u32, *norm, 0.0f32),
+        filmcraft_color::GradeSpace::Hlg { white, gamma } => (2u32, *white, *gamma),
+    };
     let p = [
         ge[0],
         ge[1],
@@ -692,14 +1643,14 @@ fn push_lumetri_steps(op: &filmcraft_render::gpufx::LumetriOp, dag_unmasked: boo
         if look_k.abs() > 1e-5 {
             let mut s = step(
                 OP_LUT_3D,
-                [lut.size as u32, 0, 0, 0],
-                &[lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], *look_k, lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0],
+                [lut.size as u32, chdr_mode, 0, 0],
+                &[lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], *look_k, lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], chdr_a, chdr_b],
             );
             s.lut = Some(lut.clone());
             out.push(s);
         }
     } else if *look > 0 && *look <= 8 && look_k.abs() > 1e-5 {
-        out.push(step(OP_LUMETRI_LOOK, [*look, 0, 0, 0], &[*look_k]));
+        out.push(step(OP_LUMETRI_LOOK, [*look, chdr_mode, 0, 0], &[*look_k, chdr_a, chdr_b]));
     }
 
     let lift_k = [ws[0] * 0.3 + ls * 0.3, ws[1] * 0.3 + ls * 0.3, ws[2] * 0.3 + ls * 0.3];
@@ -725,16 +1676,10 @@ fn push_lumetri_steps(op: &filmcraft_render::gpufx::LumetriOp, dag_unmasked: boo
             offset_k[1],
             offset_k[2],
             0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
+            chdr_a,
+            chdr_b,
         ];
-        out.push(step(OP_COLOR_WHEELS, [*grade_model, 0, 0, 0], &wheels_p));
+        out.push(step(OP_COLOR_WHEELS, [*grade_model, chdr_mode, 0, 0], &wheels_p));
     }
 
     if let Some(lw) = log_wheels.as_deref() {
@@ -755,8 +1700,10 @@ fn push_lumetri_steps(op: &filmcraft_render::gpufx::LumetriOp, dag_unmasked: boo
             lw.offset[1],
             lw.offset[2],
             0.0,
+            chdr_a,
+            chdr_b,
         ];
-        out.push(step(OP_LOG_WHEELS, [0; 4], &log_p));
+        out.push(step(OP_LOG_WHEELS, [chdr_mode, 0, 0, 0], &log_p));
     }
 
     if let Some(hw) = hdr_wheels.as_deref() {
@@ -785,37 +1732,55 @@ fn push_lumetri_steps(op: &filmcraft_render::gpufx::LumetriOp, dag_unmasked: boo
             hw.sigma,
             hw.wheel_range,
             0.0,
+            chdr_a,
+            chdr_b,
         ];
-        out.push(step(OP_HDR_WHEELS, [0; 4], &hdr_p));
+        out.push(step(OP_HDR_WHEELS, [chdr_mode, 0, 0, 0], &hdr_p));
     }
 
     if let Some(rm) = rgb_mixer.as_deref() {
-        let mix_p =
-            [rm.mat[0][0], rm.mat[0][1], rm.mat[0][2], 0.0, rm.mat[1][0], rm.mat[1][1], rm.mat[1][2], 0.0, rm.mat[2][0], rm.mat[2][1], rm.mat[2][2], 0.0];
-        out.push(step(OP_RGB_MIXER, [0; 4], &mix_p));
+        let mix_p = [
+            rm.mat[0][0],
+            rm.mat[0][1],
+            rm.mat[0][2],
+            0.0,
+            rm.mat[1][0],
+            rm.mat[1][1],
+            rm.mat[1][2],
+            0.0,
+            rm.mat[2][0],
+            rm.mat[2][1],
+            rm.mat[2][2],
+            0.0,
+            chdr_a,
+            chdr_b,
+        ];
+        out.push(step(OP_RGB_MIXER, [chdr_mode, 0, 0, 0], &mix_p));
     }
 
     let active_mask = curves.as_ref().map_or(0, |ct| ct.active_mask);
     if active_mask != 0 || *low_soft > 1e-5 || *high_soft > 1e-5 {
-        let mut s = step(OP_LUMETRI_CURVES, [active_mask, 0, 0, 0], &[*low_soft, *high_soft]);
+        let mut s = step(OP_LUMETRI_CURVES, [active_mask, chdr_mode, 0, 0], &[*low_soft, *high_soft, chdr_a, chdr_b]);
         s.curves = curves.clone();
         out.push(s);
     }
 
     if let Some(cs) = color_slice {
-        let mut p = [0.0f32; 24];
+        let mut p = [0.0f32; 26];
         for (i, band) in cs.0.iter().enumerate() {
             p[i * 3] = band[0];
             p[i * 3 + 1] = band[1];
             p[i * 3 + 2] = band[2];
         }
-        out.push(step(OP_COLOR_SLICE, [0; 4], &p));
+        p[24] = chdr_a;
+        p[25] = chdr_b;
+        out.push(step(OP_COLOR_SLICE, [chdr_mode, 0, 0, 0], &p));
     }
 
     if let Some(cw) = warper
         && cw.active_mask != 0
     {
-        let mut s = step(OP_COLOR_WARPER, [cw.active_mask, 0, 0, 0], &[]);
+        let mut s = step(OP_COLOR_WARPER, [cw.active_mask, chdr_mode, 0, 0], &[chdr_a, chdr_b]);
         s.warper = Some(cw.clone());
         out.push(s);
     }
@@ -1211,9 +2176,12 @@ fn push_qualifier_refine_steps(hsl: &filmcraft_render::gpufx::HslSecondaryParams
         out.push(med_step);
     }
     if hsl.in_out.abs() > 1e-3 && hsl.in_out_r > 0 {
-        let mut morph_step = step(OP_HSL_MORPH, [hsl.in_out_r, u32::from(hsl.in_out > 0.0), 0, 0], &[hsl.in_out.abs().min(1.0)]);
-        morph_step.preserve_orig = true;
-        out.push(morph_step);
+        let mut mx = step(OP_HSL_MORPH, [hsl.in_out_r, u32::from(hsl.in_out > 0.0), 0, 0], &[hsl.in_out.abs().min(1.0)]);
+        mx.preserve_orig = true;
+        out.push(mx);
+        let mut my = step(OP_HSL_MORPH, [hsl.in_out_r, u32::from(hsl.in_out > 0.0), 1, 0], &[hsl.in_out.abs().min(1.0)]);
+        my.preserve_orig = true;
+        out.push(my);
     }
     if !hsl.blur_rx.is_empty() || !hsl.blur_ry.is_empty() {
         let blur_start = out.len();
@@ -1706,7 +2674,10 @@ impl FxStage {
                 .as_ref()
                 .map(|c| self.curve_texture(device, queue, c))
                 .or_else(|| s.warper.as_ref().map(|cw| self.warper_texture(device, queue, cw)))
-                .or_else(|| s.samples_3d.as_ref().map(|pts| self.samples_3d_texture(device, queue, pts)));
+                .or_else(|| s.samples_3d.as_ref().map(|pts| self.samples_3d_texture(device, queue, pts)))
+                .or_else(|| {
+                    s.aux_image.as_ref().map(|img| self.rgba32f_table_texture(device, queue, &img.texels, img.w.max(1), img.h.max(1), "filmcraft-fx-aux-image"))
+                });
             let mask_tex_view = if let Some(ms) = s.dag_mask {
                 dag_regs.get(ms as usize).copied().flatten().and_then(|ti| views.get(ti).cloned())
             } else if s.use_key {
@@ -1729,7 +2700,7 @@ impl FxStage {
                 }
             };
             let mask_view = mask_tex_view.as_ref().unwrap_or(dummy);
-            let mut bytes = Vec::with_capacity(144);
+            let mut bytes = Vec::with_capacity(160);
             for v in [s.code, w, h, 0].iter().chain(&s.i1) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }

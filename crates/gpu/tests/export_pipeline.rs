@@ -342,3 +342,38 @@ fn bench_1080p_export_stages() {
     );
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn gpu_export_with_cpu_only_effect_matches_cpu_export() {
+    let Some(_) = filmcraft_gpu::ExportRenderer::new() else {
+        eprintln!("SKIPPED: no adapter");
+        return;
+    };
+    register_frame_renderer(|| Some(Box::new(GpuFrameRenderer(filmcraft_gpu::ExportRenderer::new().expect("adapter present")))));
+    let (mut p, seq, sources) = project_with(64, 64, false);
+    {
+        let p_mut = Arc::get_mut(&mut p).unwrap();
+        let q = p_mut.sequence_mut(seq).unwrap();
+        let item = &mut q.video_tracks[0].items[0];
+        let mut echo = filmcraft_project::find_effect("ec.time.echo").expect("ec.time.echo registered").instance();
+        echo.enabled = true;
+        item.effects.push(echo);
+    }
+
+    let tmp = std::env::temp_dir().join(format!("filmcraft-cpu-fx-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    for (dir, gpu) in [("cpu", GpuRendering::Off), ("auto", GpuRendering::Auto)] {
+        let mut s = ExportSettings { format: Format::PngSequence, path: tmp.join(dir).to_string_lossy().into_owned(), ..Default::default() };
+        s.range = Some(TimeRange::new(filmcraft_time::Tick::ZERO, filmcraft_time::FrameRate::FPS_24.tick_of(4)));
+        s.gpu_rendering = gpu;
+        export(&p, seq, &s, &sources, &Progress::default()).unwrap();
+    }
+
+    for i in 0..4 {
+        let name = format!("img{i:03}.png");
+        assert_parity(&png(&tmp, "cpu", &name), &png(&tmp, "auto", &name), &format!("cpu-only effect parity frame {i}"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

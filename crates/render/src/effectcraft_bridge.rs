@@ -177,7 +177,7 @@ fn map_working_space(w: WorkingSpace) -> Option<EcColorSpace> {
     })
 }
 
-fn instance_seed(cx: &FxCtx, effect_index: usize) -> u32 {
+pub(crate) fn instance_seed(cx: &FxCtx, effect_index: usize) -> u32 {
     let base = cx.env.map_or(1u64, |env| env.clip_key());
     let mixed = base ^ ((effect_index as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     ((mixed ^ (mixed >> 32)) as u32) | 1
@@ -242,6 +242,22 @@ impl EffectHost for BridgeHost<'_> {
         Some(LayerPixels { buf: Buf { img: ec_img, offset: [0.0, 0.0], scale: self.scale }, size })
     }
 
+    fn layer_source_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
+        self.layer_at(id, comp_time, false)
+    }
+
+    fn layer_masks_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
+        self.layer_at(id, comp_time, false)
+    }
+
+    fn comp_time_at_layer(&self, layer_time: f64) -> Option<f64> {
+        layer_time.is_finite().then_some(layer_time)
+    }
+
+    fn layer_time_at_comp(&self, comp_time: f64) -> Option<f64> {
+        comp_time.is_finite().then_some(comp_time)
+    }
+
     fn self_at(&self, layer_time: f64, _effects: usize) -> Option<Buf> {
         let env = self.cx.env?;
         let dt = layer_time - self.cx.seconds;
@@ -263,6 +279,10 @@ impl EffectHost for BridgeHost<'_> {
     fn params_at(&self, layer_time: f64) -> Option<Params> {
         let t = self.tick_at_layer_time(layer_time)?;
         Some(build_params_at(self.spec, self.inst, t, self.layer_size))
+    }
+
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        self.inst.params.get(id).map(|p| p.keyframes.iter().map(|k| self.cx.seconds + (k.time - self.cx.t).seconds()).collect()).unwrap_or_default()
     }
 
     fn param_at(&self, _effect_index: usize, id: &str, layer_time: f64) -> Option<Value> {
@@ -299,7 +319,7 @@ fn eval_param(ps: &ParamSpec, e: &EffectInstance, t: Tick, layer_size: [f64; 2])
                 (ParamUi::Popup { .. }, ParamValue::Choice(c)) => Value::Enum(c),
                 (ParamUi::Layer, ParamValue::Choice(c)) => Value::Layer(if c == 0 { None } else { Some(u64::from(c)) }),
                 (ParamUi::Mask, ParamValue::Choice(c)) => Value::Scalar(f64::from(c)),
-                (ParamUi::Text | ParamUi::File { .. }, ParamValue::Text(s)) => Value::Str(s),
+                (ParamUi::Text | ParamUi::File { .. } | ParamUi::Hidden, ParamValue::Text(s)) => Value::Str(s),
                 (ParamUi::Gradient, ParamValue::Gradient(stops)) => {
                     let colors = stops.iter().map(|s| (f64::from(s.pos), [s.color[0], s.color[1], s.color[2], 1.0])).collect();
                     let opacities = stops.iter().map(|s| (f64::from(s.pos), s.color[3])).collect();
@@ -411,6 +431,9 @@ pub fn apply_chain_with_offset(img: &mut Image, chain: &[(usize, &EffectInstance
     let orig = Buf { img: to_ec_image_in(img, cx.working), offset: [0.0, 0.0], scale };
     let mut cur = orig.clone();
     for &(effect_index, e) in chain {
+        if filmcraft_media::cancel::cancelled() {
+            break;
+        }
         if let Some(spec) = filmcraft_effects::find(&e.effect) {
             let masks_on = e.param("masks_on").and_then(|p| p.value.as_bool()).unwrap_or(true);
             if masks_on && !e.masks.is_empty() {
@@ -446,6 +469,9 @@ pub fn apply_chain(img: &mut Image, chain: &[(usize, &EffectInstance)], cx: &FxC
     let orig = Buf { img: to_ec_image_in(img, cx.working), offset: [0.0, 0.0], scale };
     let mut cur = orig.clone();
     for &(effect_index, e) in chain {
+        if filmcraft_media::cancel::cancelled() {
+            break;
+        }
         if let Some(spec) = filmcraft_effects::find(&e.effect) {
             let masks_on = e.param("masks_on").and_then(|p| p.value.as_bool()).unwrap_or(true);
             if masks_on && !e.masks.is_empty() {
@@ -483,6 +509,7 @@ fn run_spec(spec: &'static EffectSpec, e: &EffectInstance, cx: &FxCtx, effect_in
         effect_index,
         working_space: map_working_space(cx.working),
         working_linear: false,
+        linear_aux_encoding: map_working_space(cx.working),
         float_depth: true,
         shutter: cx.env.and_then(|env| env.shutter()),
         layer_span: cx.env.map(|env| (0.0, env.clip_seconds().max(0.0))),

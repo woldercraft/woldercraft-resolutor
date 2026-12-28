@@ -501,14 +501,6 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
     };
     let cases: Vec<(&str, Box<dyn Fn(&mut Scene, ClipId)>)> = vec![
         ("an effect without a GPU implementation", Box::new(|s, a| fx(s, a, "emboss"))),
-        (
-            "a Transform with a shutter angle (motion blur)",
-            Box::new(|s, a| {
-                fx(s, a, "transform");
-                set(s, a, "transform", "shutter_override", ParamValue::Bool(true));
-                set(s, a, "transform", "shutter_angle", ParamValue::Float(180.0));
-            }),
-        ),
         ("Motion at 50 %", Box::new(|s, a| set(s, a, "motion", "scale", ParamValue::Float(50.0)))),
     ];
     for scale in [1.0, 0.5] {

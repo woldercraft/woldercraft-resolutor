@@ -92,6 +92,15 @@ fn groups() -> Vec<(&'static str, Vec<CommandSpec>)> {
                     has_seq,
                     remove_silence,
                 ),
+                spec(
+                    "sequence.matchAudioSample",
+                    "Match Audio Sample…",
+                    &["Sequence"],
+                    None,
+                    r#"{"samples":[obj]?,"paths":[str]?,"sampleClips":[id]?,"similarity":f?,"prePad":n?,"postPad":n?,"action":str?,"tracks":str?}"#,
+                    has_seq,
+                    crate::sample_match::match_audio_sample,
+                ),
                 spec("sequence.goToNextGap", "Next in Sequence", &["Sequence", "Go to Gap"], Some("Shift+;"), "{}", has_seq, |s, p| {
                     go_to_gap(s, p, true, false)
                 }),

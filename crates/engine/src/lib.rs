@@ -50,6 +50,7 @@ pub mod project_tools;
 pub mod proxies;
 pub mod relink;
 pub mod remix;
+pub mod sample_match;
 pub mod scene_detect;
 pub mod scopes;
 pub mod script_commands;

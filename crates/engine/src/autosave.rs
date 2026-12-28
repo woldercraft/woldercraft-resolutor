@@ -185,6 +185,8 @@ pub struct Preferences {
     pub media_browser: crate::media_browser::MediaBrowserPrefs,
     /// Remove Silence settings (Sequence ▸ Remove Silence and Clip ▸ Remove Silence).
     pub silence: crate::sequence_tools::SilencePrefs,
+    /// Match Audio Sample settings (Sequence ▸ Match Audio Sample and Clip ▸ Match Audio Sample).
+    pub sample_match: crate::sample_match::SampleMatchPrefs,
 }
 
 impl Default for Preferences {
@@ -214,6 +216,7 @@ impl Default for Preferences {
             project_panel: Default::default(),
             media_browser: Default::default(),
             silence: Default::default(),
+            sample_match: Default::default(),
         }
     }
 }
