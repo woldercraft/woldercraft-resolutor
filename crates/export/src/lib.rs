@@ -51,6 +51,7 @@ mod format;
 mod output;
 mod registry;
 mod run;
+#[cfg(any(unix, windows))]
 mod segmented;
 mod stats;
 mod still_encode;

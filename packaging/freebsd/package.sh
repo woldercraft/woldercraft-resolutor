@@ -81,7 +81,10 @@ fi
 # FreeBSD's install(1) has no -D: create the directories first.
 mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/mime/packages" \
   "$STAGE/share/metainfo" "$STAGE/share/icons" "$STAGE/share/doc/filmcraft"
-install -m 755 "$BIN/filmcraft" "$BIN/filmcraft-cli" "$STAGE/bin/"
+APP_BIN="filmcraft"
+if [[ -f "$BIN/resolutor" ]]; then APP_BIN="resolutor"; fi
+install -m 755 "$BIN/$APP_BIN" "$STAGE/bin/filmcraft"
+install -m 755 "$BIN/filmcraft-cli" "$STAGE/bin/"
 strip "$STAGE/bin/filmcraft" "$STAGE/bin/filmcraft-cli" 2>/dev/null || true
 # The desktop entry, MIME type, metainfo and icons are the freedesktop files Linux ships.
 install -m 644 "$LINUX/$APP_ID.desktop" "$STAGE/share/applications/$APP_ID.desktop"
