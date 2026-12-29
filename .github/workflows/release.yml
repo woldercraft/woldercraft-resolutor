@@ -25,7 +25,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         shell: bash
         run: |
@@ -42,7 +42,7 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
@@ -62,7 +62,7 @@ jobs:
           cp target/release/resolutor target/release/filmcraft-cli "$OUT/"
           cp -f NOTICE LICENSE LICENSE-MIT LICENSE-APACHE "$OUT/" 2>/dev/null || true
           tar -czf "dist/$OUT.tar.gz" "$OUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: resolutor-linux-x86_64
           path: dist/resolutor-*.tar.gz
@@ -72,7 +72,7 @@ jobs:
     needs: version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -82,7 +82,7 @@ jobs:
       - name: Package Windows MSI and Portable ZIP
         shell: pwsh
         run: pwsh packaging/windows/package.ps1 -Arch x64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: resolutor-windows-x64
           path: |
@@ -94,7 +94,7 @@ jobs:
     needs: version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
@@ -108,7 +108,7 @@ jobs:
           cp target/release/resolutor target/release/filmcraft-cli "$OUT/"
           cp -f NOTICE LICENSE LICENSE-MIT LICENSE-APACHE "$OUT/" 2>/dev/null || true
           tar -czf "dist/$OUT.tar.gz" "$OUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: resolutor-macos-arm64
           path: dist/resolutor-*.tar.gz
@@ -118,13 +118,13 @@ jobs:
     needs: [version, linux, windows, macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
       - name: List release assets
         run: ls -lh artifacts/
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: Resolutor ${{ needs.version.outputs.version }}
